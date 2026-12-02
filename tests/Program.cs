@@ -1,0 +1,254 @@
+using System.Diagnostics;
+using System.Text.Json;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
+
+var scratch = Directory.CreateTempSubdirectory("redmine-sync-test-");
+try
+{
+    var builder = WebApplication.CreateSlimBuilder();
+    builder.Logging.ClearProviders();
+    builder.WebHost.UseUrls("http://127.0.0.1:0");
+    await using var app = builder.Build();
+
+    var now = DateTimeOffset.UtcNow.AddSeconds(-10);
+    var source = new[]
+    {
+        new Ticket(1, 4, 5, now.AddYears(-1), now, [new(11, "old ticket update"), new(12, "")]),
+        new Ticket(2, 4, 5, now.AddYears(-3), now, [new(21, "excluded by creation date")]),
+        new Ticket(3, 9, 5, now.AddYears(-1), now, [new(31, "excluded by project")]),
+        new Ticket(4, 4, 5, now.AddYears(-1), now.AddDays(-2), [new(41, "excluded until rescan")]),
+        new Ticket(5, 4, 5, now.AddYears(-1), now, [])
+    };
+    var remote = new List<GitHubIssue>();
+    var detailReads = new List<int>();
+    var writes = 0;
+    var issueFailure = "";
+    var commentFailure = "";
+    var listCalls = 0;
+    var honorUpdatedFilter = false;
+    string? requestedUpdatedLowerBound = null;
+
+    app.MapGet("/redmine/issues.json", (HttpRequest request) =>
+    {
+        Check(request.Headers["X-Redmine-API-Key"] == "redmine-test-key", "Redmine authentication");
+        Check(request.Query["sort"] == "id:asc", "stable sort");
+        Check(request.Query["op[status_id]"] == "*", "all Redmine statuses");
+        Check(request.Query["op[project_id]"] == "=" && request.Query["v[project_id][]"] == "4", "server project filter");
+        Check(request.Query["op[tracker_id]"] == "=" && request.Query["v[tracker_id][]"] == "5", "server tracker filter");
+        Check(request.Query["op[issue_id]"] == ">=", "ID continuation");
+        var firstId = int.Parse(request.Query["v[issue_id][]"].ToString());
+        listCalls++;
+        // Return one row per page and deliberately ignore scope filters to exercise the
+        // client's fallback check. A later assertion checks the incremental query value.
+        requestedUpdatedLowerBound = request.Query["v[updated_on][]"].FirstOrDefault();
+        var rows = source.Where(ticket => ticket.Id >= firstId && (!honorUpdatedFilter ||
+            requestedUpdatedLowerBound is null || ticket.Updated >= DateTimeOffset.Parse(requestedUpdatedLowerBound)))
+            .Take(1).Select(ticket => ticket.Json(includeJournals: false));
+        return Results.Json(new { issues = rows });
+    });
+    app.MapGet("/redmine/issues/{id:int}.json", (int id, HttpRequest request) =>
+    {
+        Check(request.Query["include"] == "journals", "journal detail request");
+        detailReads.Add(id);
+        return Results.Json(new { issue = source.Single(ticket => ticket.Id == id).Json(includeJournals: true) });
+    });
+    app.MapGet("/repos/demo/sync/issues", (HttpRequest request) =>
+    {
+        Check(request.Headers.Authorization == "Bearer github-test-token", "GitHub authentication");
+        Check(request.Query["state"] == "all", "closed issue recovery");
+        return Results.Json(remote.Select(issue => new { issue.Number, issue.Body, issue.State }));
+    });
+    app.MapPost("/repos/demo/sync/issues", async (Payload payload, HttpContext context) =>
+    {
+        writes++;
+        if (issueFailure == "reject")
+        {
+            issueFailure = "";
+            return Results.UnprocessableEntity();
+        }
+        var issue = new GitHubIssue(remote.Count + 1, payload.Title!, payload.Body);
+        remote.Add(issue);
+        if (issueFailure == "disconnect")
+        {
+            issueFailure = "";
+            await context.Response.StartAsync();
+            context.Abort();
+        }
+        return Results.Json(new { issue.Number }, statusCode: 201);
+    });
+    app.MapGet("/repos/demo/sync/issues/{number:int}/comments", (int number) =>
+        Results.Json(remote.Single(issue => issue.Number == number).Comments
+            .Select((body, index) => new { body, id = index + 1 })));
+    app.MapPost("/repos/demo/sync/issues/{number:int}/comments", (int number, Payload payload) =>
+    {
+        writes++;
+        if (commentFailure == "before")
+        {
+            commentFailure = "";
+            return Results.StatusCode(503);
+        }
+        var comments = remote.Single(issue => issue.Number == number).Comments;
+        comments.Add(payload.Body);
+        if (commentFailure == "after")
+        {
+            commentFailure = "";
+            return Results.StatusCode(503);
+        }
+        return Results.Json(new { id = comments.Count }, statusCode: 201);
+    });
+
+    await app.StartAsync();
+    var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+    var config = Path.Combine(scratch.FullName, "config.json");
+    var state = Path.Combine(scratch.FullName, "sync.state.json");
+    await File.WriteAllTextAsync(config, JsonSerializer.Serialize(new
+    {
+        redmine_url = address + "/redmine",
+        github_api_url = address,
+        repository = "demo/sync",
+        filters = new { project_id = 4, tracker_id = 5, created_from = now.AddYears(-2) },
+        initial = new { updated_since = now.AddDays(-1) },
+        templates = new { issue_title = "{subject} (#{id})" }
+    }));
+    var appDll = Path.Combine(AppContext.BaseDirectory, "RedmineToGitHub.dll");
+
+    await RunAsync(0, "--dry-run");
+    Check(writes == 0 && !File.Exists(state) && !File.Exists(state + ".lock"), "dry-run leaves destination and state untouched");
+    Check(detailReads.SequenceEqual([1, 5]) && listCalls > 2, "selective paged candidate details");
+    detailReads.Clear();
+
+    issueFailure = "reject";
+    await RunAsync(1);
+    Check(remote.Count == 0, "definite rejection did not create an issue");
+    issueFailure = "disconnect";
+    await RunAsync(1);
+    Check(remote.Count == 1 && remote[0].Comments.Count == 0, "create accepted despite disconnected response");
+    remote[0].State = "closed";
+    commentFailure = "after";
+    await RunAsync(1);
+    Check(remote.Count == 1 && remote[0].Comments.Count == 1, "issue recovery and ambiguous comment");
+    await RunAsync(0);
+    Check(remote.Count == 2 && remote[0].Comments.Count == 2, "comment recovery without duplicate");
+    Check(remote[0].Title == "Ticket 1 (#1)" && remote[0].Comments[1].Contains("status_id"), "external template and attribute history");
+    using var checkpoint = JsonDocument.Parse(File.ReadAllText(state));
+    var firstCheckpoint = checkpoint.RootElement.GetProperty("Checkpoint").GetDateTimeOffset();
+
+    remote[0].Body = "Human edited body";
+    remote[0].Title = "Human title";
+    remote[0].Comments.Add("Human investigation");
+    source[0].History.Add(new(13, "latest"));
+    source[0].Updated = DateTimeOffset.UtcNow;
+    source[1].Updated = source[0].Updated;
+    source[3].Updated = source[3].Updated.AddMinutes(1);
+
+    var writesBefore = writes;
+    commentFailure = "before";
+    await RunAsync(1);
+    await RunAsync(1);
+    Check(writes == writesBefore + 1, "unconfirmed absent write is not repeated automatically");
+    using var failedState = JsonDocument.Parse(File.ReadAllText(state));
+    Check(failedState.RootElement.GetProperty("Checkpoint").GetDateTimeOffset() == firstCheckpoint,
+        "failure preserves checkpoint");
+    Check(DateTimeOffset.Parse(requestedUpdatedLowerBound!) >= firstCheckpoint.AddSeconds(-61),
+        "delta query uses the checkpoint instead of initial.updated_since");
+    await RunAsync(0, "--retry-unconfirmed");
+    Check(remote[0].Comments.Count == 4 && remote[0].Title == "Human title" &&
+        remote[0].Body == "Human edited body" && remote[0].State == "closed" &&
+        remote[0].Comments.Contains("Human investigation"), "delta preserves edited issue and appends journal");
+
+    using var stateBeforeRescan = JsonDocument.Parse(File.ReadAllText(state));
+    var beforeRescan = stateBeforeRescan.RootElement.GetProperty("Checkpoint").GetString();
+    await RunAsync(0, "--rescan");
+    using var afterRescan = JsonDocument.Parse(File.ReadAllText(state));
+    Check(afterRescan.RootElement.GetProperty("Checkpoint").GetString() == beforeRescan, "rescan preserves delta cursor");
+    Check(remote.Count == 3 && remote[2].Title == "Ticket 4 (#4)", "rescan imports previously outside the initial bound");
+
+    writesBefore = writes;
+    await RunAsync(0);
+    Check(writes == writesBefore, "re-run avoids duplicate updates");
+    Check(!detailReads.Contains(2) && !detailReads.Contains(3), "excluded tickets never fetched");
+    foreach (var ticket in source)
+        ticket.Updated = now.AddMinutes(-5);
+    honorUpdatedFilter = true;
+    detailReads.Clear();
+    listCalls = 0;
+    await RunAsync(0);
+    Check(listCalls == 1 && detailReads.Count == 0 && writes == writesBefore, "empty delta is a single list call");
+    Console.WriteLine("Integration smoke tests passed.");
+
+    async Task RunAsync(int expectedExit, params string[] flags)
+    {
+        var start = new ProcessStartInfo("dotnet")
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        foreach (var arg in new[] { appDll, "sync", "--config", config }.Concat(flags))
+            start.ArgumentList.Add(arg);
+        start.Environment["REDMINE_API_KEY"] = "redmine-test-key";
+        start.Environment["GITHUB_TOKEN"] = "github-test-token";
+        using var process = Process.Start(start)!;
+        var output = process.StandardOutput.ReadToEndAsync();
+        var error = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        Check(process.ExitCode == expectedExit,
+            $"expected exit {expectedExit}, got {process.ExitCode}: {await output}{await error}");
+    }
+}
+finally
+{
+    scratch.Delete(recursive: true);
+}
+
+static void Check(bool condition, string message)
+{
+    if (!condition)
+        throw new InvalidOperationException(message);
+}
+
+internal sealed record Payload(string Body, string? Title);
+
+internal sealed class GitHubIssue(int number, string title, string body)
+{
+    public int Number { get; } = number;
+    public string Title { get; set; } = title;
+    public string Body { get; set; } = body;
+    public string State { get; set; } = "open";
+    public List<string> Comments { get; } = [];
+}
+
+internal sealed record Journal(int Id, string Notes);
+
+internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffset created,
+    DateTimeOffset updated, List<Journal> journals)
+{
+    public int Id { get; } = id;
+    public DateTimeOffset Updated { get; set; } = updated;
+    public List<Journal> History { get; } = journals;
+
+    public object Json(bool includeJournals) => new
+    {
+        id = Id,
+        subject = $"Ticket {Id}",
+        description = "Synthetic issue",
+        project = new { id = projectId, name = "Example" },
+        tracker = new { id = trackerId, name = "Task" },
+        status = new { id = 6, name = "Done" },
+        created_on = created,
+        updated_on = Updated,
+        journals = includeJournals ? History.Select(journal => new
+        {
+            id = journal.Id,
+            notes = journal.Notes,
+            created_on = Updated,
+            user = new { name = "Example User" },
+            details = journal.Notes.Length > 0 ? [] : new[]
+            {
+                new { property = "attr", name = "status_id", old_value = "1", new_value = "6" }
+            }
+        }) : null
+    };
+}

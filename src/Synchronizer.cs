@@ -1,0 +1,231 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace RedmineToGitHub;
+
+internal sealed class Synchronizer(Settings settings, SyncOptions options, RedmineApi redmine, GitHubApi github)
+{
+    private readonly StateStore store = new(settings.StatePath, options.DryRun);
+    private readonly string source = Hash(settings.RedmineUrl.AbsoluteUri);
+
+    public async Task RunAsync(CancellationToken cancellation)
+    {
+        using var stateLock = store.Lock();
+        var destination = Hash($"{source}\n{settings.GitHubApiUrl.AbsoluteUri}\n{settings.Repository.ToLowerInvariant()}");
+        var state = store.Load(destination);
+        var started = DateTimeOffset.UtcNow;
+        var lowerBound = state.Checkpoint?.AddMinutes(-1) ?? settings.Initial.UpdatedSince?.Value;
+        if (options.Rescan)
+            lowerBound = null;
+        else if (state.Checkpoint is null && lowerBound is null && !settings.Filters.HasScope)
+            throw new SyncException("First sync requires filters or initial.updated_since. Use --rescan for an intentional full scan.");
+
+        await ReconcileAsync(state, cancellation);
+
+        var issues = 0;
+        var journals = 0;
+        await foreach (var id in redmine.CandidatesAsync(lowerBound, cancellation))
+        {
+            var issue = await redmine.DetailsAsync(id, cancellation);
+            if (!settings.Filters.Matches(issue, lowerBound))
+                continue;
+
+            var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
+            var values = IssueValues(issue, url);
+            var history = issue.GetProperty("journals").EnumerateArray()
+                .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
+            ImportedIssue? imported = state.Issues.GetValueOrDefault(id);
+            if (imported is null)
+            {
+                var marker = Marker(id);
+                var existing = await github.FindIssueAsync(marker, cancellation);
+                if (existing is { } number)
+                {
+                    imported = await ReadImportedAsync(number, id, cancellation);
+                    state.Issues.Add(id, imported);
+                    store.Save(state);
+                }
+                else
+                {
+                    var title = Templates.Render(settings.Templates.IssueTitle, values);
+                    var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
+                    if (title.Length is < 1 or > 256)
+                        throw new SyncException($"Rendered title for Redmine #{id} must be 1–256 characters.");
+                    await WriteAsync(state, new(id, null), async () =>
+                    {
+                        var created = await github.CreateIssueAsync(title, body, cancellation);
+                        imported = new ImportedIssue(created, []);
+                        state.Issues.Add(id, imported);
+                    });
+                    Console.WriteLine($"{Verb} create issue for Redmine #{id}");
+                    issues++;
+                }
+            }
+
+            foreach (var journal in history)
+            {
+                var journalId = journal.GetProperty("id").GetInt32();
+                if (journalId <= 0)
+                    throw new SyncException("Redmine returned an invalid journal ID.");
+                if (imported?.Journals.Contains(journalId) == true)
+                    continue;
+
+                var journalValues = JournalValues(journal, id, url);
+                if (journalValues["notes"].Length == 0 && journalValues["changes"].Length == 0)
+                    continue;
+                var body = WithMarker(Marker(id, journalId), Templates.Render(settings.Templates.JournalBody, journalValues));
+                await WriteAsync(state, new(id, journalId), async () =>
+                {
+                    await github.AddCommentAsync(imported!.Number, body, cancellation);
+                    imported.Journals.Add(journalId);
+                });
+                imported?.Journals.Add(journalId);
+                Console.WriteLine($"{Verb} append Redmine #{id} journal #{journalId}");
+                journals++;
+            }
+        }
+
+        if (!options.Rescan && (state.Checkpoint is null || started > state.Checkpoint))
+        {
+            state.Checkpoint = started;
+            store.Save(state);
+        }
+        Console.WriteLine($"{(options.DryRun ? "Planned" : "Added")}: {issues} issue(s), {journals} journal(s).");
+    }
+
+    private string Verb => options.DryRun ? "Would" : "Did";
+
+    private async Task ReconcileAsync(SyncState state, CancellationToken cancellation)
+    {
+        if (state.Pending is not { } pending)
+            return;
+
+        var id = pending.IssueId;
+        var journalId = pending.JournalId;
+        var marker = Marker(id, journalId);
+        var confirmed = false;
+        if (journalId is { } journal)
+        {
+            var imported = state.Issues[id];
+            var markers = await github.CommentMarkersAsync(imported.Number, cancellation);
+            confirmed = markers.Contains(marker);
+            if (confirmed)
+                imported.Journals.Add(journal);
+        }
+        else if (await github.FindIssueAsync(marker, cancellation) is { } number)
+        {
+            state.Issues.Add(id, await ReadImportedAsync(number, id, cancellation));
+            confirmed = true;
+        }
+
+        if (!confirmed && !options.RetryUnconfirmed)
+            throw new SyncException($"Pending GitHub write for Redmine #{id}, journal {journalId?.ToString() ?? "none"}, could not be confirmed. " +
+                "Verify the destination before using --retry-unconfirmed.");
+
+        state.Pending = null;
+        store.Save(state);
+        Console.WriteLine(confirmed ? $"Confirmed pending GitHub write for Redmine #{id}."
+            : $"Cleared unconfirmed GitHub write for Redmine #{id}; current sync scope determines whether to retry it.");
+    }
+
+    private async Task<ImportedIssue> ReadImportedAsync(int number, int id, CancellationToken cancellation)
+    {
+        var markers = await github.CommentMarkersAsync(number, cancellation);
+        var journals = new HashSet<int>();
+        var prefix = $"<!-- redmine-sync:{source}:{id}:";
+        const string suffix = " -->";
+        foreach (var marker in markers)
+        {
+            if (marker.StartsWith(prefix, StringComparison.Ordinal) && marker.EndsWith(suffix, StringComparison.Ordinal)
+                && int.TryParse(marker.AsSpan(prefix.Length, marker.Length - prefix.Length - suffix.Length), out var journal)
+                && journal > 0 && marker == Marker(id, journal))
+                journals.Add(journal);
+        }
+        return new(number, journals);
+    }
+
+    private async Task WriteAsync(SyncState state, PendingWrite pending, Func<Task> write)
+    {
+        if (options.DryRun)
+            return;
+
+        state.Pending = pending;
+        store.Save(state);
+        try
+        {
+            await write();
+        }
+        catch (ApiException e) when (e.Rejected)
+        {
+            state.Pending = null;
+            store.Save(state);
+            throw;
+        }
+        state.Pending = null;
+        store.Save(state);
+    }
+
+    private string Marker(int id, int? journalId = null) =>
+        FormattableString.Invariant($"<!-- redmine-sync:{source}:{id}:{journalId?.ToString(CultureInfo.InvariantCulture) ?? "issue"} -->");
+
+    private static string Hash(string value) =>
+        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    private static string WithMarker(string marker, string body)
+    {
+        var result = $"{marker}\n\n{body}";
+        if (result.Length > 65_536)
+            throw new SyncException("Rendered GitHub body exceeds 65,536 characters. Adjust the template.");
+        return result;
+    }
+
+    private static Dictionary<string, string> IssueValues(JsonElement issue, string url)
+    {
+        var fields = new[]
+        {
+            ("Project", "project"), ("Tracker", "tracker"), ("Status", "status"), ("Priority", "priority"),
+            ("Assignee", "assigned_to"), ("Target version", "fixed_version"), ("Author", "author"),
+            ("Created", "created_on"), ("Updated", "updated_on")
+        };
+        return new()
+        {
+            ["id"] = issue.GetProperty("id").GetRawText(),
+            ["url"] = url,
+            ["subject"] = Text(issue, "subject"),
+            ["description"] = Text(issue, "description"),
+            ["fields"] = string.Join('\n', fields.Select(field => (field.Item1, Value: Text(issue, field.Item2)))
+                .Where(field => field.Value.Length != 0).Select(field => $"- {field.Item1}: {field.Value}"))
+        };
+    }
+
+    private static Dictionary<string, string> JournalValues(JsonElement journal, int id, string url)
+    {
+        var changes = journal.GetProperty("details").EnumerateArray().Select(detail =>
+            $"- {Text(detail, "property")}/{Text(detail, "name")}: {Text(detail, "old_value")} → {Text(detail, "new_value")}");
+        return new()
+        {
+            ["id"] = id.ToString(CultureInfo.InvariantCulture),
+            ["url"] = url,
+            ["journal_id"] = journal.GetProperty("id").GetRawText(),
+            ["author"] = Text(journal, "user"),
+            ["created_on"] = Text(journal, "created_on"),
+            ["notes"] = Text(journal, "notes").Trim(),
+            ["changes"] = string.Join('\n', changes)
+        };
+    }
+
+    private static string Text(JsonElement element, string property)
+    {
+        if (!element.TryGetProperty(property, out var value))
+            return "";
+        return value.ValueKind switch
+        {
+            JsonValueKind.Null => "",
+            JsonValueKind.String => value.GetString()!,
+            JsonValueKind.Object when value.TryGetProperty("name", out var name) => name.GetString() ?? "",
+            _ => value.GetRawText()
+        };
+    }
+}
