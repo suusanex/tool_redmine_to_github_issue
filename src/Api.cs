@@ -1,0 +1,143 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+
+namespace RedmineToGitHub;
+
+internal sealed class Api(Uri baseUrl, HttpClient client, string service)
+{
+    public async Task<JsonElement> SendAsync(
+        HttpMethod method, string path, CancellationToken cancellation, object? payload = null)
+    {
+        using var request = new HttpRequestMessage(method, new Uri(baseUrl, path));
+        if (payload is not null)
+            request.Content = JsonContent.Create(payload);
+
+        using var response = await client.SendAsync(request, cancellation);
+        if (!response.IsSuccessStatusCode)
+            throw new ApiException(service, method, response.StatusCode);
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
+        return document.RootElement.Clone();
+    }
+}
+
+internal sealed class ApiException(string service, HttpMethod method, HttpStatusCode status)
+    : Exception($"{service} {method} returned HTTP {(int)status}.")
+{
+    // Response codes indicating rejection before creation. Treat other write failures as ambiguous.
+    public bool Rejected => status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized
+        or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity;
+}
+
+internal sealed class RedmineApi(Api api, Filters filters)
+{
+    public async IAsyncEnumerable<int> CandidatesAsync(DateTimeOffset? lowerBound,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
+    {
+        if (filters.UpdatedLowerBound(lowerBound) > filters.UpdatedTo?.Value)
+            yield break;
+
+        long nextId = 1;
+        while (true)
+        {
+            var response = await api.SendAsync(HttpMethod.Get,
+                $"issues.json?{filters.Query(nextId, lowerBound)}", cancellation);
+            var page = response.GetProperty("issues");
+            if (page.GetArrayLength() == 0)
+                yield break;
+
+            foreach (var issue in page.EnumerateArray())
+            {
+                var id = issue.GetProperty("id").GetInt32();
+                if (id < nextId)
+                    throw new SyncException("Redmine did not honor ascending issue ID pagination.");
+                nextId = (long)id + 1;
+                if (filters.Matches(issue, lowerBound))
+                    yield return id;
+            }
+        }
+    }
+
+    public async Task<JsonElement> DetailsAsync(int id, CancellationToken cancellation)
+    {
+        var response = await api.SendAsync(HttpMethod.Get, $"issues/{id}.json?include=journals", cancellation);
+        var issue = response.GetProperty("issue");
+        if (issue.GetProperty("id").GetInt32() != id)
+            throw new SyncException("Redmine returned a different issue than requested.");
+        return issue;
+    }
+}
+
+internal sealed class GitHubApi(Api api, string repository)
+{
+    private readonly string issues = $"repos/{repository}/issues";
+    private Dictionary<string, int>? issueMarkers;
+
+    public async Task<int?> FindIssueAsync(string marker, CancellationToken cancellation)
+    {
+        if (issueMarkers is null)
+        {
+            var markers = new Dictionary<string, int>(StringComparer.Ordinal);
+            await foreach (var issue in PagesAsync($"{issues}?state=all&sort=created&direction=asc", cancellation))
+            {
+                if (issue.TryGetProperty("pull_request", out _))
+                    continue;
+                var found = ReadMarker(issue);
+                if (found is not null)
+                    markers.TryAdd(found, issue.GetProperty("number").GetInt32());
+            }
+            issueMarkers = markers;
+        }
+        return issueMarkers.TryGetValue(marker, out var number) ? number : null;
+    }
+
+    public async Task<HashSet<string>> CommentMarkersAsync(int number, CancellationToken cancellation)
+    {
+        var markers = new HashSet<string>(StringComparer.Ordinal);
+        await foreach (var comment in PagesAsync($"{issues}/{number}/comments?", cancellation))
+        {
+            if (ReadMarker(comment) is { } marker)
+                markers.Add(marker);
+        }
+        return markers;
+    }
+
+    public async Task<int> CreateIssueAsync(string title, string body, CancellationToken cancellation)
+    {
+        var issue = await api.SendAsync(HttpMethod.Post, issues, cancellation, new { title, body });
+        var number = issue.GetProperty("number").GetInt32();
+        return number > 0 ? number : throw new SyncException("GitHub returned an invalid issue number.");
+    }
+
+    public async Task AddCommentAsync(int number, string body, CancellationToken cancellation)
+    {
+        var comment = await api.SendAsync(HttpMethod.Post, $"{issues}/{number}/comments", cancellation, new { body });
+        if (comment.GetProperty("id").GetInt64() <= 0)
+            throw new SyncException("GitHub returned an invalid comment ID.");
+    }
+
+    private async IAsyncEnumerable<JsonElement> PagesAsync(string path,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
+    {
+        for (var page = 1; ; page++)
+        {
+            var separator = path.EndsWith('?') ? "" : "&";
+            var entries = await api.SendAsync(HttpMethod.Get, $"{path}{separator}per_page=100&page={page}", cancellation);
+            foreach (var entry in entries.EnumerateArray())
+                yield return entry;
+            if (entries.GetArrayLength() < 100)
+                yield break;
+        }
+    }
+
+    private static string? ReadMarker(JsonElement resource)
+    {
+        var body = resource.GetProperty("body").GetString();
+        var firstLine = body?.Split('\n', 2)[0].TrimEnd('\r');
+        return firstLine?.StartsWith("<!-- redmine-sync:", StringComparison.Ordinal) == true
+            ? firstLine
+            : null;
+    }
+}

@@ -1,0 +1,20 @@
+{
+  "redmine_url": "https://redmine.example.invalid/",
+  "github_api_url": "https://api.github.com/",
+  "repository": "example-owner/example-repo",
+  "redmine_key_env": "REDMINE_API_KEY",
+  "github_token_env": "GITHUB_TOKEN",
+  "state_path": "sync.state.json",
+  "filters": {
+    "project_id": 42,
+    "created_from": "2025-01-01T00:00:00Z"
+  },
+  "initial": {
+    "updated_since": "2026-01-01T00:00:00Z"
+  },
+  "templates": {
+    "issue_title": "[Redmine #{id}] {subject}",
+    "issue_body": "Source: {url}\n\n{description}\n\n{fields}",
+    "journal_body": "Redmine journal #{journal_id} by {author} ({created_on})\n\n{notes}\n\n{changes}"
+  }
+}
