@@ -8,7 +8,8 @@ namespace RedmineToGitHub;
 internal sealed class Api(Uri baseUrl, HttpClient client, string service)
 {
     public async Task<JsonElement> SendAsync(
-        HttpMethod method, string path, CancellationToken cancellation, object? payload = null, string? apiVersion = null)
+        HttpMethod method, string path, CancellationToken cancellation, object? payload = null, string? apiVersion = null,
+        bool readValidationError = false)
     {
         using var request = new HttpRequestMessage(method, new Uri(baseUrl, path));
         if (apiVersion is not null)
@@ -21,7 +22,12 @@ internal sealed class Api(Uri baseUrl, HttpClient client, string service)
         {
             using var response = await client.SendAsync(request, cancellation);
             if (!response.IsSuccessStatusCode)
-                throw new ApiException(endpoint, response.StatusCode);
+            {
+                var validation = readValidationError && response.StatusCode == HttpStatusCode.UnprocessableEntity
+                    ? await ReadValidationErrorAsync(response, request.Headers.Authorization?.Parameter, cancellation)
+                    : null;
+                throw new ApiException(endpoint, response.StatusCode, validation);
+            }
             await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
             using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
             return document.RootElement.Clone();
@@ -39,10 +45,64 @@ internal sealed class Api(Uri baseUrl, HttpClient client, string service)
             throw new SyncException($"{endpoint} request failed ({e.HttpRequestError}).");
         }
     }
+
+    private static async Task<string?> ReadValidationErrorAsync(
+        HttpResponseMessage response, string? token, CancellationToken cancellation)
+    {
+        var details = new List<string>();
+        if (response.Headers.TryGetValues("X-GitHub-Request-Id", out var ids))
+            AddValue("GitHub request ID", ids.FirstOrDefault());
+
+        try
+        {
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
+            var root = document.RootElement;
+            Add("message", root);
+            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("errors", out var errors) &&
+                errors.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var error in errors.EnumerateArray().Take(3))
+                {
+                    if (error.ValueKind == JsonValueKind.String)
+                        AddValue("error", error.GetString());
+                    Add("resource", error);
+                    Add("field", error);
+                    Add("code", error);
+                    Add("message", error);
+                }
+            }
+        }
+        catch (Exception e) when (e is JsonException or HttpRequestException or IOException ||
+            e is OperationCanceledException && !cancellation.IsCancellationRequested)
+        {
+            // Preserve HTTP 422 when the optional error body cannot be read.
+        }
+
+        return details.Count == 0 ? null : string.Join("; ", details);
+
+        void Add(string key, JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.Object && element.TryGetProperty(key, out var property) &&
+                property.ValueKind == JsonValueKind.String)
+                AddValue(key, property.GetString());
+        }
+
+        void AddValue(string key, string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+
+            if (!string.IsNullOrEmpty(token))
+                value = value.Replace(token, "[redacted]", StringComparison.Ordinal);
+            value = string.Concat(value.ReplaceLineEndings(" ").Where(c => !char.IsControl(c)));
+            details.Add($"{key}: {(value.Length > 400 ? value[..400] + "…" : value)}");
+        }
+    }
 }
 
-internal sealed class ApiException(string endpoint, HttpStatusCode status)
-    : Exception($"{endpoint} returned HTTP {(int)status}.")
+internal sealed class ApiException(string endpoint, HttpStatusCode status, string? details)
+    : Exception($"{endpoint} returned HTTP {(int)status}.{(details is null ? "" : $" {details}")}")
 {
     // Response codes indicating rejection before creation. Treat other write failures as ambiguous.
     public bool Rejected => status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized
@@ -179,7 +239,8 @@ internal sealed class GitHubApi(Api api, string repository)
         if (!dryRun)
         {
             await api.SendAsync(HttpMethod.Patch, path, cancellation,
-                new { issue_field_values = new[] { new { field_id = fieldId, value = option } } }, IssueFieldsApiVersion);
+                new { issue_field_values = new[] { new { field_id = fieldId, value = option } } },
+                IssueFieldsApiVersion, readValidationError: true);
             var updated = await api.SendAsync(HttpMethod.Get, fieldsPath, cancellation,
                 apiVersion: IssueFieldsApiVersion);
             if (!HasPriority(updated, fieldId, option))

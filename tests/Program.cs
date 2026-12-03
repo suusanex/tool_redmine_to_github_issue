@@ -38,6 +38,7 @@ try
     int? rescanTicketDetailStatus = null;
     var priorityWrites = 0;
     var failAfterPriorityWrite = false;
+    var rejectNewIssuePriority = false;
     string? requestedUpdatedLowerBound = null;
 
     app.MapGet("/redmine/issue_statuses.json", () =>
@@ -120,12 +121,30 @@ try
         var issue = remote.Single(issue => issue.Number == number);
         return Results.Json(new { issue.Title, issue.Body });
     });
-    app.MapPatch("/repos/demo/sync/issues/{number:int}", (int number, JsonElement payload) =>
+    app.MapPatch("/repos/demo/sync/issues/{number:int}", (int number, JsonElement payload, HttpContext context) =>
     {
         if (payload.TryGetProperty("issue_field_values", out var fields))
         {
             Check(payload.EnumerateObject().Count() == 1 && fields.GetArrayLength() == 1 &&
                 fields[0].GetProperty("field_id").GetInt64() == 123, "only the priority field is updated");
+            if (rejectNewIssuePriority && number == 4)
+            {
+                context.Response.Headers["X-GitHub-Request-Id"] = "TEST:422";
+                return Results.Json(new
+                {
+                    message = "Validation Failed",
+                    errors = new[]
+                    {
+                        new
+                        {
+                            field = "issue_field_values",
+                            code = "invalid",
+                            message = "Unknown priority option for github-test-token",
+                            value = "private response value"
+                        }
+                    }
+                }, statusCode: 422);
+            }
             remote.Single(issue => issue.Number == number).Priority = fields[0].GetProperty("value").GetString();
             priorityWrites++;
             if (failAfterPriorityWrite)
@@ -374,6 +393,16 @@ try
     failAfterPriorityWrite = true;
     await RunAsync(1, "--rescan");
     Check(priorityWrites == 1 && remote[0].Priority == "緊急", "priority write accepted before API failure");
+    rejectNewIssuePriority = true;
+    var rejectedPriority = await RunAsync(1, "--rescan");
+    Check(remote.Count == 4 && remote[3].Priority is null, "issue creation survives a rejected priority update");
+    Check(rejectedPriority.Contains("Priority sync failed for Redmine #2 and GitHub issue #4") &&
+        rejectedPriority.Contains("GitHub field ID 123") && rejectedPriority.Contains("HTTP 422") &&
+        rejectedPriority.Contains("field: issue_field_values") && rejectedPriority.Contains("code: invalid") &&
+        rejectedPriority.Contains("Unknown priority option") && rejectedPriority.Contains("TEST:422") &&
+        !rejectedPriority.Contains("github-test-token") && !rejectedPriority.Contains("private response value"),
+        "priority failure reports the operation and GitHub validation details without disclosing token or value");
+    rejectNewIssuePriority = false;
     await RunAsync(0, "--rescan");
     Check(priorityWrites == 2 && remote.Count == 4 && remote[3].Priority == "P2",
         "retry skips the applied priority and sets priority on a new issue");

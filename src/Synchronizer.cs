@@ -56,7 +56,9 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
                     imported = new ImportedIssue(created, []);
                     state.Issues.Add(id, imported);
                 });
-                Console.WriteLine($"{Verb} create issue for Redmine #{id}");
+                Console.WriteLine(imported is null
+                    ? $"Would create issue for Redmine #{id}"
+                    : $"Did create issue for Redmine #{id} as GitHub issue #{imported.Number}");
                 issues++;
             }
             // An update can be retried by comparing the saved Issue's content again.
@@ -68,13 +70,22 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
 
             if (settings.GitHubPriority is { } priority &&
                 issue.TryGetProperty("priority", out var sourcePriority) && sourcePriority.ValueKind == JsonValueKind.Object &&
-                sourcePriority.TryGetProperty("id", out var priorityId) &&
-                priority.Mapping.TryGetValue(priorityId.GetInt32(), out var option))
+                sourcePriority.TryGetProperty("id", out var sourcePriorityId) &&
+                priority.Mapping.TryGetValue(sourcePriorityId.GetInt32(), out var option))
             {
                 // The issue is recorded before updating its priority. Retries compare the remote value.
-                if (imported is null || await github.SyncPriorityAsync(
-                    imported.Number, priority.FieldId, option, options.DryRun, cancellation))
-                    Console.WriteLine($"{Verb} set priority for Redmine #{id}");
+                try
+                {
+                    if (imported is null || await github.SyncPriorityAsync(
+                        imported.Number, priority.FieldId, option, options.DryRun, cancellation))
+                        Console.WriteLine($"{Verb} set priority for Redmine #{id}");
+                }
+                catch (Exception e) when (e is ApiException or SyncException)
+                {
+                    throw new SyncException($"Priority sync failed for Redmine #{id} and GitHub issue #{imported!.Number} " +
+                        $"(Redmine priority ID {sourcePriorityId.GetInt32()}, GitHub field ID {priority.FieldId}). " +
+                        $"Sync stopped. {e.Message}");
+                }
             }
 
             foreach (var journal in history)
