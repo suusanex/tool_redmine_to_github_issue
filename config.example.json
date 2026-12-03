@@ -13,6 +13,18 @@
   "initial": {
     "updated_since": "2026-01-01T00:00:00Z"
   },
+  "import_fields": {
+    "standard_fields": {
+      "project": "RedmineProject",
+      "status": "RedmineStatus",
+      "fixed_version": "RedmineVersion"
+    },
+    "custom_fields": {
+      "12": "RedmineCategory",
+      "18": "RedmineSeverity",
+      "25": "CustomerTicket"
+    }
+  },
   "templates": {
     "issue_title": "[Redmine #{id}] {subject}",
     "issue_body": "Source: {url}\n\n{description}\n\n{fields}",

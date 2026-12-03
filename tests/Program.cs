@@ -25,6 +25,8 @@ try
     var remote = new List<GitHubIssue>();
     var detailReads = new List<int>();
     var writes = 0;
+    var contentWrites = 0;
+    var contentFailure = "";
     var issueFailure = "";
     var commentFailure = "";
     var listCalls = 0;
@@ -101,6 +103,26 @@ try
         }
         return Results.Json(new { issue.Number }, statusCode: 201);
     });
+    app.MapGet("/repos/demo/sync/issues/{number:int}", (int number) =>
+    {
+        var issue = remote.Single(issue => issue.Number == number);
+        return Results.Json(new { issue.Title, issue.Body });
+    });
+    app.MapPatch("/repos/demo/sync/issues/{number:int}", (int number, JsonElement payload) =>
+    {
+        contentWrites++;
+        Check(payload.EnumerateObject().Count() == 2 && payload.TryGetProperty("title", out _) &&
+            payload.TryGetProperty("body", out _), "content update only sends title and body");
+        var failure = contentFailure;
+        contentFailure = "";
+        if (failure == "before")
+            return Results.StatusCode(503);
+
+        var issue = remote.Single(issue => issue.Number == number);
+        issue.Title = payload.GetProperty("title").GetString()!;
+        issue.Body = payload.GetProperty("body").GetString()!;
+        return failure == "after" ? Results.StatusCode(503) : Results.Json(new { issue.Number });
+    });
     app.MapGet("/repos/demo/sync/issues/{number:int}/comments", (int number) =>
         Results.Json(remote.Single(issue => issue.Number == number).Comments
             .Select((body, index) => new { body, id = index + 1 })));
@@ -158,12 +180,17 @@ try
     Check(remote.All(issue => issue.Labels?.SequenceEqual(["redmine", "要確認"]) == true),
         "issue creation sends configured label names");
     Check(remote[0].Title == "Ticket 1 (#1)" && remote[0].Comments[1].Contains("status_id"), "external template and attribute history");
+    Check(contentWrites == 0 && remote[0].Body.Contains("- Project: Example\n- Tracker: Task\n- Status: Example status") &&
+        remote[0].Body.Contains("- Created: ") && remote[0].Body.Contains("- Updated: "),
+        "omitting import_fields uses the default standard fields");
+    var issueMarker = remote[0].Body.Split('\n')[0];
     using var checkpoint = JsonDocument.Parse(File.ReadAllText(state));
     var firstCheckpoint = checkpoint.RootElement.GetProperty("Checkpoint").GetDateTimeOffset();
 
     remote[0].Body = "Human edited body";
     remote[0].Title = "Human title";
     remote[0].Comments.Add("Human investigation");
+    remote[0].Assignee = "octocat";
     source[0].History.Add(new(13, "latest"));
     source[0].Updated = DateTimeOffset.UtcNow;
     source[1].Updated = source[0].Updated;
@@ -180,9 +207,12 @@ try
     Check(DateTimeOffset.Parse(requestedUpdatedLowerBound!) >= firstCheckpoint.AddSeconds(-61),
         "delta query uses the checkpoint instead of initial.updated_since");
     await RunAsync(0, "--retry-unconfirmed");
-    Check(remote[0].Comments.Count == 4 && remote[0].Title == "Human title" &&
-        remote[0].Body == "Human edited body" && remote[0].State == "closed" &&
-        remote[0].Comments.Contains("Human investigation"), "delta preserves edited issue and appends journal");
+    Check(remote[0].Title == "Ticket 1 (#1)" && remote[0].Body.StartsWith(issueMarker + "\n") &&
+        !remote[0].Body.Contains("Human edited body"), "delta replaces GitHub edits and restores marker");
+    Check(remote[0].Comments.Count == 4 && remote[0].Comments.Contains("Human investigation") &&
+        remote[0].State == "closed" && remote[0].Assignee == "octocat" &&
+        remote[0].Labels?.SequenceEqual(["redmine", "要確認"]) == true,
+        "delta preserves GitHub metadata and existing comments while appending a journal");
 
     using var stateBeforeRescan = JsonDocument.Parse(File.ReadAllText(state));
     var beforeRescan = stateBeforeRescan.RootElement.GetProperty("Checkpoint").GetString();
@@ -232,9 +262,68 @@ try
     detailReads.Clear();
     await RunAsync(0, "--rescan");
     Check(statusListCalls == 2 && detailReads.SequenceEqual([1]), "numeric status filter matches only that ID");
+    var importFields = JsonNode.Parse("""
+        {
+          "standard_fields": { "project": "RedmineProject", "fixed_version": "RedmineVersion" },
+          "custom_fields": { "12": "RedmineCategory", "18": "RedmineSeverity", "25": "CustomerTicket" }
+        }
+        """)!.AsObject();
+    configWithoutLabels["import_fields"] = importFields;
+    configWithoutLabels["templates"]!["issue_title"] = "Redmine {id}: {subject}";
+    configWithoutLabels["templates"]!["issue_body"] = "{description}\n\n### Redmine data\n{fields}";
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    source[0].Version = "Release A";
+    source[0].CustomFields[12] = new string?[] { "Network", "", "Storage", null };
+    source[0].CustomFields[18] = "High";
+    source[0].CustomFields[25] = "";
+    var updatesBefore = contentWrites;
+    await RunAsync(0, "--rescan");
+    Check(contentWrites == updatesBefore + 1 && remote[0].Title == "Redmine 1: Ticket 1" &&
+        remote[0].Body.Contains("### Redmine data") && remote[0].Body.Contains("- RedmineProject: Example") &&
+        remote[0].Body.Contains("- RedmineVersion: Release A") && !remote[0].Body.Contains("- Tracker:"),
+        "rescan applies edited templates and standard field selection");
+    Check(remote[0].Body.Contains("- RedmineCategory: Network\n- RedmineCategory: Storage\n- RedmineSeverity: High") &&
+        !remote[0].Body.Contains("CustomerTicket"), "rescan formats individual custom values and skips empty values");
+    Check(remote[1].Title == "Ticket 5 (#5)" && remote[2].Title == "Ticket 4 (#4)",
+        "rescan leaves out-of-scope issues unchanged");
+
+    source[0].Subject = "Updated subject";
+    source[0].Description = "Updated description";
+    source[0].Version = null;
+    source[0].CustomFields[12] = Array.Empty<string>();
+    source[0].CustomFields[18] = null;
+    source[0].CustomFields[25] = "ACME-42";
+    source[0].Updated = DateTimeOffset.UtcNow;
+    var originalBody = remote[0].Body;
+    var originalState = await File.ReadAllTextAsync(state);
+    var plan = await RunAsync(0, "--dry-run");
+    Check(plan.Contains("Would update issue for Redmine #1") && contentWrites == updatesBefore + 1 &&
+        remote[0].Body == originalBody && await File.ReadAllTextAsync(state) == originalState,
+        "dry-run reports a content update without writing issue or state");
+
+    contentFailure = "before";
+    await RunAsync(1);
+    Check(remote[0].Body == originalBody && await File.ReadAllTextAsync(state) == originalState,
+        "failed update leaves the issue and checkpoint available for retry");
+    await RunAsync(0);
+    Check(remote[0].Title == "Redmine 1: Updated subject" &&
+        remote[0].Body.Contains("Updated description") && remote[0].Body.Contains("- CustomerTicket: ACME-42") &&
+        !remote[0].Body.Contains("Synthetic issue") && !remote[0].Body.Contains("RedmineVersion") &&
+        !remote[0].Body.Contains("RedmineCategory") && !remote[0].Body.Contains("RedmineSeverity"),
+        "retry applies latest title, description and fields and removes empty values");
+
+    importFields["standard_fields"]!.AsObject().Remove("project");
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    contentFailure = "after";
+    await RunAsync(1, "--rescan");
+    Check(!remote[0].Body.Contains("RedmineProject") && remote[0].Body.StartsWith(issueMarker + "\n"),
+        "rescan strips removed fields while preserving the issue marker");
+    updatesBefore = contentWrites;
+    await RunAsync(0, "--rescan");
+    Check(contentWrites == updatesBefore, "retry of an applied update and unchanged rescan do not PATCH");
     Console.WriteLine("Integration smoke tests passed.");
 
-    async Task RunAsync(int expectedExit, params string[] flags)
+    async Task<string> RunAsync(int expectedExit, params string[] flags)
     {
         var start = new ProcessStartInfo("dotnet")
         {
@@ -250,8 +339,10 @@ try
         var output = process.StandardOutput.ReadToEndAsync();
         var error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
+        var stdout = await output;
         Check(process.ExitCode == expectedExit,
-            $"expected exit {expectedExit}, got {process.ExitCode}: {await output}{await error}");
+            $"expected exit {expectedExit}, got {process.ExitCode}: {stdout}{await error}");
+        return stdout;
     }
 }
 finally
@@ -273,6 +364,7 @@ internal sealed class GitHubIssue(int number, string title, string body)
     public string Title { get; set; } = title;
     public string Body { get; set; } = body;
     public string State { get; set; } = "open";
+    public string? Assignee { get; set; }
     public string[]? Labels { get; init; }
     public List<string> Comments { get; } = [];
 }
@@ -284,14 +376,20 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
 {
     public int Id { get; } = id;
     public int StatusId { get; set; } = 6;
+    public string Subject { get; set; } = $"Ticket {id}";
+    public string Description { get; set; } = "Synthetic issue";
+    public string? Version { get; set; }
+    public Dictionary<int, object?> CustomFields { get; } = [];
     public DateTimeOffset Updated { get; set; } = updated;
     public List<Journal> History { get; } = journals;
 
     public object Json(bool includeJournals, int? statusOverride = null) => new
     {
         id = Id,
-        subject = $"Ticket {Id}",
-        description = "Synthetic issue",
+        subject = Subject,
+        description = Description,
+        fixed_version = Version is null ? null : new { id = 9, name = Version },
+        custom_fields = includeJournals ? CustomFields.Select(field => new { id = field.Key, value = field.Value }) : null,
         project = new { id = projectId, name = "Example" },
         tracker = new { id = trackerId, name = "Task" },
         status = new { id = statusOverride ?? StatusId, name = "Example status" },

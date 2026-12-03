@@ -25,40 +25,45 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         await ReconcileAsync(state, cancellation);
 
         var issues = 0;
+        var updates = 0;
         var journals = 0;
         await foreach (var issue in redmine.IssuesAsync(lowerBound, cancellation))
         {
             var id = issue.GetProperty("id").GetInt32();
             var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
+            var marker = Marker(id);
             var values = IssueValues(issue, url);
+            var title = Templates.Render(settings.Templates.IssueTitle, values);
+            var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
+            if (title.Length is < 1 or > 256)
+                throw new SyncException($"Rendered title for Redmine #{id} must be 1–256 characters.");
+
             var history = issue.GetProperty("journals").EnumerateArray()
                 .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
             ImportedIssue? imported = state.Issues.GetValueOrDefault(id);
+            if (imported is null && await github.FindIssueAsync(marker, cancellation) is { } number)
+            {
+                imported = await ReadImportedAsync(number, id, cancellation);
+                state.Issues.Add(id, imported);
+                store.Save(state);
+            }
+
             if (imported is null)
             {
-                var marker = Marker(id);
-                var existing = await github.FindIssueAsync(marker, cancellation);
-                if (existing is { } number)
+                await WriteAsync(state, new(id, null), async () =>
                 {
-                    imported = await ReadImportedAsync(number, id, cancellation);
+                    var created = await github.CreateIssueAsync(title, body, settings.GitHubLabels, cancellation);
+                    imported = new ImportedIssue(created, []);
                     state.Issues.Add(id, imported);
-                    store.Save(state);
-                }
-                else
-                {
-                    var title = Templates.Render(settings.Templates.IssueTitle, values);
-                    var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
-                    if (title.Length is < 1 or > 256)
-                        throw new SyncException($"Rendered title for Redmine #{id} must be 1–256 characters.");
-                    await WriteAsync(state, new(id, null), async () =>
-                    {
-                        var created = await github.CreateIssueAsync(title, body, settings.GitHubLabels, cancellation);
-                        imported = new ImportedIssue(created, []);
-                        state.Issues.Add(id, imported);
-                    });
-                    Console.WriteLine($"{Verb} create issue for Redmine #{id}");
-                    issues++;
-                }
+                });
+                Console.WriteLine($"{Verb} create issue for Redmine #{id}");
+                issues++;
+            }
+            // An update can be retried by comparing the saved Issue's content again.
+            else if (await github.SyncIssueContentAsync(imported.Number, title, body, options.DryRun, cancellation))
+            {
+                Console.WriteLine($"{Verb} update issue for Redmine #{id}");
+                updates++;
             }
 
             foreach (var journal in history)
@@ -72,10 +77,10 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
                 var journalValues = JournalValues(journal, id, url);
                 if (journalValues["notes"].Length == 0 && journalValues["changes"].Length == 0)
                     continue;
-                var body = WithMarker(Marker(id, journalId), Templates.Render(settings.Templates.JournalBody, journalValues));
+                var commentBody = WithMarker(Marker(id, journalId), Templates.Render(settings.Templates.JournalBody, journalValues));
                 await WriteAsync(state, new(id, journalId), async () =>
                 {
-                    await github.AddCommentAsync(imported!.Number, body, cancellation);
+                    await github.AddCommentAsync(imported!.Number, commentBody, cancellation);
                     imported.Journals.Add(journalId);
                 });
                 imported?.Journals.Add(journalId);
@@ -89,7 +94,7 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
             state.Checkpoint = started;
             store.Save(state);
         }
-        Console.WriteLine($"{(options.DryRun ? "Planned" : "Added")}: {issues} issue(s), {journals} journal(s).");
+        Console.WriteLine($"{(options.DryRun ? "Planned" : "Added")}: {issues} issue(s), {journals} journal(s). Issue updates: {updates}.");
     }
 
     private string Verb => options.DryRun ? "Would" : "Did";
@@ -178,23 +183,50 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         return result;
     }
 
-    private static Dictionary<string, string> IssueValues(JsonElement issue, string url)
+    private static readonly Dictionary<string, string> DefaultFields = new()
     {
-        var fields = new[]
+        ["project"] = "Project", ["tracker"] = "Tracker", ["status"] = "Status", ["priority"] = "Priority",
+        ["assigned_to"] = "Assignee", ["fixed_version"] = "Target version", ["author"] = "Author",
+        ["created_on"] = "Created", ["updated_on"] = "Updated"
+    };
+
+    private Dictionary<string, string> IssueValues(JsonElement issue, string url) => new()
+    {
+        ["id"] = issue.GetProperty("id").GetRawText(),
+        ["url"] = url,
+        ["subject"] = Text(issue, "subject"),
+        ["description"] = Text(issue, "description"),
+        ["fields"] = string.Join('\n', FieldLines(issue))
+    };
+
+    private IEnumerable<string> FieldLines(JsonElement issue)
+    {
+        var configuration = settings.ImportFields;
+        foreach (var (key, name) in configuration?.StandardFields ?? DefaultFields)
         {
-            ("Project", "project"), ("Tracker", "tracker"), ("Status", "status"), ("Priority", "priority"),
-            ("Assignee", "assigned_to"), ("Target version", "fixed_version"), ("Author", "author"),
-            ("Created", "created_on"), ("Updated", "updated_on")
-        };
-        return new()
+            var value = Text(issue, key);
+            if (!string.IsNullOrWhiteSpace(value))
+                yield return $"- {name}: {value.ReplaceLineEndings("\n  ")}";
+        }
+
+        if (configuration is null || configuration.CustomFields.Count == 0 ||
+            !issue.TryGetProperty("custom_fields", out var fields) || fields.ValueKind != JsonValueKind.Array)
+            yield break;
+
+        foreach (var field in fields.EnumerateArray())
         {
-            ["id"] = issue.GetProperty("id").GetRawText(),
-            ["url"] = url,
-            ["subject"] = Text(issue, "subject"),
-            ["description"] = Text(issue, "description"),
-            ["fields"] = string.Join('\n', fields.Select(field => (field.Item1, Value: Text(issue, field.Item2)))
-                .Where(field => field.Value.Length != 0).Select(field => $"- {field.Item1}: {field.Value}"))
-        };
+            if (!configuration.CustomFields.TryGetValue(field.GetProperty("id").GetInt32(), out var name) ||
+                !field.TryGetProperty("value", out var value))
+                continue;
+
+            IEnumerable<JsonElement> entries = value.ValueKind == JsonValueKind.Array ? value.EnumerateArray() : [value];
+            foreach (var entry in entries)
+            {
+                var text = TextValue(entry);
+                if (!string.IsNullOrWhiteSpace(text))
+                    yield return $"- {name}: {text.ReplaceLineEndings("\n  ")}";
+            }
+        }
     }
 
     private static Dictionary<string, string> JournalValues(JsonElement journal, int id, string url)
@@ -213,16 +245,14 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         };
     }
 
-    private static string Text(JsonElement element, string property)
+    private static string Text(JsonElement element, string property) =>
+        element.TryGetProperty(property, out var value) ? TextValue(value) : "";
+
+    private static string TextValue(JsonElement value) => value.ValueKind switch
     {
-        if (!element.TryGetProperty(property, out var value))
-            return "";
-        return value.ValueKind switch
-        {
-            JsonValueKind.Null => "",
-            JsonValueKind.String => value.GetString()!,
-            JsonValueKind.Object when value.TryGetProperty("name", out var name) => name.GetString() ?? "",
-            _ => value.GetRawText()
-        };
-    }
+        JsonValueKind.Null => "",
+        JsonValueKind.String => value.GetString()!,
+        JsonValueKind.Object when value.TryGetProperty("name", out var name) => name.GetString() ?? "",
+        _ => value.GetRawText()
+    };
 }

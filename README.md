@@ -1,6 +1,8 @@
 # Redmine to GitHub Issues
 
-Redmine の課題を GitHub Issue として作成し、取得できた Journal のコメントと属性変更を GitHub のコメントへ追記する CLI です。既存の Issue のタイトル・本文・コメント・ステータスは GitHub で自由に管理できます。Redmine へのアクセスは読み取りのみです。
+Redmine の課題を GitHub Issue として作成し、同期対象の Issue のタイトル・本文を Redmine の最新情報で更新する CLI です。取得できた Journal のコメントと属性変更は GitHub のコメントへ追記します。Redmine へのアクセスは読み取りのみです。
+
+**GitHub で直接編集したタイトル・本文は、課題が同期対象になった際にテンプレートの生成結果で上書きされます。** GitHub 側だけで管理する情報はコメントなどに記録してください。既存コメント、ステータス、担当者、ラベルは GitHub 側で管理できます。
 
 ## セットアップ
 
@@ -31,9 +33,34 @@ dotnet src/bin/Release/net10.0/RedmineToGitHub.dll sync --config /path/to/config
 - **初回**は継続フィルタか `initial.updated_since` の少なくとも一方を指定します。両方を指定したときは積集合が対象です。
 - **次回以降**は継続フィルタと前回成功した実行の開始時刻を使います。開始時刻の直前 1 分を重ねて取得し、重複は状態で除きます。実行環境と Redmine の時計は同期して運用してください。
 - **再検索**は `--rescan` を付けます。初回用日時と差分カーソルを使わず、継続フィルタの範囲を読み直します。差分カーソルは保持します。フィルタを広げたときや過去の取り込み漏れを補うときに利用します。フィルタなしで指定するとアクセスできる全課題が対象です。
-- **試行**は通常同期または再検索に `--dry-run` を付けます。予定の課題 ID と Journal ID、件数を表示します。GitHub API は照合に使用し、状態ファイルは読み取りのみです。
+- **試行**は通常同期または再検索に `--dry-run` を付けます。Issue の作成・タイトルや本文の更新・Journal の追加予定と件数を表示します。GitHub API は照合に使用し、状態ファイルは読み取りのみです。
 
-一覧は Redmine API の検索と ID 順のページ取得を使用します。選別結果はクライアントでも確認し、条件に合う課題のみ詳細と Journal を取得します。GitHub へ取り込んだ後に条件から外れた課題はそのまま残り、再び対象になれば未取り込みの Journal を追加します。
+一覧は Redmine API の検索と ID 順のページ取得を使用します。選別結果はクライアントでも確認し、条件に合う課題のみ詳細と Journal を取得します。GitHub へ取り込んだ後に条件から外れた課題はそのまま残り、再び対象になればタイトル・本文の差分を反映し、未取り込みの Journal を追加します。
+
+## Issue 本文に出力するフィールド
+
+`import_fields.standard_fields` には Redmine の課題詳細 API の項目名と出力名、`import_fields.custom_fields` にはカスタムフィールドの ID と出力名を指定します。以下は設定ファイルに追加する項目の例です。
+
+```json
+"import_fields": {
+  "standard_fields": {
+    "project": "RedmineProject",
+    "status": "RedmineStatus",
+    "fixed_version": "RedmineVersion"
+  },
+  "custom_fields": {
+    "12": "RedmineCategory",
+    "18": "RedmineSeverity",
+    "25": "CustomerTicket"
+  }
+}
+```
+
+本文テンプレートの `{fields}` に `- 出力名: 値` の形式で展開します。複数値は値ごとに1行を出力します。値が空になったり設定から外れたりした項目は、同期時に本文から消えます。カスタムフィールドの値は課題詳細 API の応答から取得します。
+
+`import_fields` の省略時または `null` の場合は、従来の標準フィールド（プロジェクト、トラッカー、ステータス、優先度、担当者、対象バージョン、作成者、作成日時、更新日時）を出力します。設定オブジェクトを指定した場合は、各一覧に記載したフィールドのみが対象です。GitHub の Issue 検索欄で `is:issue in:body "RedmineCategory: Network"` のように検索できます。
+
+フィールド設定やテンプレートの変更を既存 Issue に反映するには `sync --config /path/to/config.json --rescan` を実行します。事前に同じコマンドへ `--dry-run` を付けて更新予定を確認できます。
 
 ## テンプレートと同期状態
 
@@ -43,9 +70,9 @@ dotnet src/bin/Release/net10.0/RedmineToGitHub.dll sync --config /path/to/config
 | `issue_body` | `{id}` `{subject}` `{url}` `{description}` `{fields}` |
 | `journal_body` | `{id}` `{url}` `{journal_id}` `{author}` `{created_on}` `{notes}` `{changes}` |
 
-状態には課題と Issue の対応、取り込み済み Journal と差分カーソルを保存します。`state_path` の相対パスは設定ファイルの位置が基準です。状態をバックアップしてください。GitHub 本文先頭の非表示マーカーは状態を復旧する際に使います。GitHub での本文編集は通常どおり行えますが、状態とマーカーを両方失うと対応の自動復元ができません。
+状態には課題と Issue の対応、取り込み済み Journal と差分カーソルを保存します。`state_path` の相対パスは設定ファイルの位置が基準です。状態をバックアップしてください。GitHub 本文先頭の非表示マーカーは状態を復旧する際に使います。状態とマーカーの両方がある場合は状態を優先し、状態を失った場合は本文のマーカーから対応を復元します。
 
-API エラーがあると終了コード 1 を返し、差分カーソルを保持します。POST の結果が不明な場合、再実行で既存のマーカーを確認します。送信済みなら状態を復旧して続行します。照合できない場合は対象 Issue やコメントを GitHub 上で確認し、未作成と判断した場合だけ `--retry-unconfirmed` を指定してください。現在の取り込み範囲に含まれる場合に再送されます。
+API エラーがあると終了コード 1 を返し、差分カーソルを保持します。タイトル・本文の更新失敗後は、次回同期で現在の内容を再比較し、差異があれば更新します。Issue やコメントを作成する POST の結果が不明な場合、再実行で既存のマーカーを確認します。送信済みなら状態を復旧して続行します。照合できない場合は対象 Issue やコメントを GitHub 上で確認し、未作成と判断した場合だけ `--retry-unconfirmed` を指定してください。現在の取り込み範囲に含まれる場合に再送されます。
 
 同期対象は API で閲覧できる課題情報と、新たに取得できる Journal です。過去の Journal の編集・削除、添付ファイルの実体、GitHub 側のステータス・担当者の同期は対象外です。Redmine で `updated_on` が変わらない操作は通常の差分取得に現れません。取得可能な Journal の補完には再検索を使えます。
 

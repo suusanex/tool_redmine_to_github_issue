@@ -127,6 +127,19 @@ internal sealed class GitHubApi(Api api, string repository)
         return number > 0 ? number : throw new SyncException("GitHub returned an invalid issue number.");
     }
 
+    public async Task<bool> SyncIssueContentAsync(
+        int number, string title, string body, bool dryRun, CancellationToken cancellation)
+    {
+        var path = $"{issues}/{number}";
+        var issue = await api.SendAsync(HttpMethod.Get, path, cancellation);
+        if (issue.GetProperty("title").GetString() == title && issue.GetProperty("body").GetString() == body)
+            return false;
+
+        if (!dryRun)
+            await api.SendAsync(HttpMethod.Patch, path, cancellation, new { title, body });
+        return true;
+    }
+
     public async Task AddCommentAsync(int number, string body, CancellationToken cancellation)
     {
         var comment = await api.SendAsync(HttpMethod.Post, $"{issues}/{number}/comments", cancellation, new { body });

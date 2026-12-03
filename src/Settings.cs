@@ -20,6 +20,7 @@ internal sealed record Settings
     public Filters Filters { get; init; } = new();
     public Initial Initial { get; init; } = new();
     public Templates Templates { get; init; } = new();
+    public ImportFields? ImportFields { get; init; }
 
     public static Settings Load(string path)
     {
@@ -47,6 +48,7 @@ internal sealed record Settings
 
         settings.Filters.Validate();
         settings.Templates.Validate();
+        settings.ImportFields?.Validate();
         return settings with
         {
             RedmineUrl = ApiBase(settings.RedmineUrl),
@@ -70,6 +72,23 @@ internal sealed record Settings
             ? value
             : throw new SyncException("A configured credential environment variable is missing or invalid.");
     }
+}
+
+internal sealed record ImportFields
+{
+    public Dictionary<string, string> StandardFields { get; init; } = [];
+    public Dictionary<int, string> CustomFields { get; init; } = [];
+
+    public void Validate()
+    {
+        if (StandardFields is null || CustomFields is null ||
+            StandardFields.Any(field => !Regex.IsMatch(field.Key, @"\A[a-z][a-z0-9_]*\z") ||
+                field.Key == "custom_fields" || !ValidName(field.Value)) ||
+            CustomFields.Any(field => field.Key <= 0 || !ValidName(field.Value)))
+            throw new SyncException("import_fields requires standard field keys or positive custom field IDs and single-line output names.");
+    }
+
+    private static bool ValidName(string? name) => !string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl);
 }
 
 internal sealed record Initial
