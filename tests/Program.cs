@@ -29,13 +29,31 @@ try
     var commentFailure = "";
     var listCalls = 0;
     var honorUpdatedFilter = false;
+    var expectedStatusOperator = "*";
+    var statusListCalls = 0;
+    int? rescanTicketDetailStatus = null;
     string? requestedUpdatedLowerBound = null;
 
+    app.MapGet("/redmine/issue_statuses.json", () =>
+    {
+        statusListCalls++;
+        return Results.Json(new
+        {
+            issue_statuses = new[]
+            {
+                new { id = 6, is_closed = true },
+                new { id = 7, is_closed = false },
+                new { id = 8, is_closed = false }
+            }
+        });
+    });
     app.MapGet("/redmine/issues.json", (HttpRequest request) =>
     {
         Check(request.Headers["X-Redmine-API-Key"] == "redmine-test-key", "Redmine authentication");
         Check(request.Query["sort"] == "id:asc", "stable sort");
-        Check(request.Query["op[status_id]"] == "*", "all Redmine statuses");
+        Check(request.Query["op[status_id]"] == expectedStatusOperator, "Redmine status operator");
+        if (expectedStatusOperator == "=")
+            Check(request.Query["v[status_id][]"] == "7", "numeric status filter");
         Check(request.Query["op[project_id]"] == "=" && request.Query["v[project_id][]"] == "4", "server project filter");
         Check(request.Query["op[tracker_id]"] == "=" && request.Query["v[tracker_id][]"] == "5", "server tracker filter");
         Check(request.Query["op[issue_id]"] == ">=", "ID continuation");
@@ -53,7 +71,11 @@ try
     {
         Check(request.Query["include"] == "journals", "journal detail request");
         detailReads.Add(id);
-        return Results.Json(new { issue = source.Single(ticket => ticket.Id == id).Json(includeJournals: true) });
+        return Results.Json(new
+        {
+            issue = source.Single(ticket => ticket.Id == id).Json(
+                includeJournals: true, statusOverride: id == 4 ? rescanTicketDetailStatus : null)
+        });
     });
     app.MapGet("/repos/demo/sync/issues", (HttpRequest request) =>
     {
@@ -184,6 +206,32 @@ try
     listCalls = 0;
     await RunAsync(0);
     Check(listCalls == 1 && detailReads.Count == 0 && writes == writesBefore, "empty delta is a single list call");
+    Check(statusListCalls == 0, "omitted status filter does not fetch statuses");
+
+    var filters = configWithoutLabels["filters"]!.AsObject();
+    filters["status_id"] = "open";
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    expectedStatusOperator = "o";
+    source[0].StatusId = 7;
+    source[3].StatusId = 8;
+    source[0].History.Add(new(14, "open ticket update"));
+    source[3].History.Add(new(42, "other open status update"));
+    source[4].History.Add(new(51, "closed ticket update"));
+    await RunAsync(0, "--rescan");
+    Check(statusListCalls == 1 && detailReads.SequenceEqual([1, 4]), "open filter accepts multiple open status IDs");
+    Check(writes == writesBefore + 2 && remote[1].Comments.Count == 0, "open filter skips closed ticket journals");
+
+    rescanTicketDetailStatus = 6;
+    source[3].History.Add(new(43, "closed after listing"));
+    await RunAsync(0, "--rescan");
+    Check(statusListCalls == 2 && writes == writesBefore + 2, "detail status recheck skips newly closed ticket");
+
+    filters["status_id"] = 7;
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    expectedStatusOperator = "=";
+    detailReads.Clear();
+    await RunAsync(0, "--rescan");
+    Check(statusListCalls == 2 && detailReads.SequenceEqual([1]), "numeric status filter matches only that ID");
     Console.WriteLine("Integration smoke tests passed.");
 
     async Task RunAsync(int expectedExit, params string[] flags)
@@ -235,17 +283,18 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
     DateTimeOffset updated, List<Journal> journals)
 {
     public int Id { get; } = id;
+    public int StatusId { get; set; } = 6;
     public DateTimeOffset Updated { get; set; } = updated;
     public List<Journal> History { get; } = journals;
 
-    public object Json(bool includeJournals) => new
+    public object Json(bool includeJournals, int? statusOverride = null) => new
     {
         id = Id,
         subject = $"Ticket {Id}",
         description = "Synthetic issue",
         project = new { id = projectId, name = "Example" },
         tracker = new { id = trackerId, name = "Task" },
-        status = new { id = 6, name = "Done" },
+        status = new { id = statusOverride ?? StatusId, name = "Example status" },
         created_on = created,
         updated_on = Updated,
         journals = includeJournals ? History.Select(journal => new

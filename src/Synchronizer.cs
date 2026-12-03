@@ -26,12 +26,9 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
 
         var issues = 0;
         var journals = 0;
-        await foreach (var id in redmine.CandidatesAsync(lowerBound, cancellation))
+        await foreach (var issue in redmine.IssuesAsync(lowerBound, cancellation))
         {
-            var issue = await redmine.DetailsAsync(id, cancellation);
-            if (!settings.Filters.Matches(issue, lowerBound))
-                continue;
-
+            var id = issue.GetProperty("id").GetInt32();
             var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
             var values = IssueValues(issue, url);
             var history = issue.GetProperty("journals").EnumerateArray()

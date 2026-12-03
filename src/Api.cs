@@ -33,12 +33,13 @@ internal sealed class ApiException(string service, HttpMethod method, HttpStatus
 
 internal sealed class RedmineApi(Api api, Filters filters)
 {
-    public async IAsyncEnumerable<int> CandidatesAsync(DateTimeOffset? lowerBound,
+    public async IAsyncEnumerable<JsonElement> IssuesAsync(DateTimeOffset? lowerBound,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
     {
         if (filters.UpdatedLowerBound(lowerBound) > filters.UpdatedTo?.Value)
             yield break;
 
+        var openStatusIds = filters.OpenOnly ? await OpenStatusIdsAsync(cancellation) : null;
         long nextId = 1;
         while (true)
         {
@@ -54,13 +55,27 @@ internal sealed class RedmineApi(Api api, Filters filters)
                 if (id < nextId)
                     throw new SyncException("Redmine did not honor ascending issue ID pagination.");
                 nextId = (long)id + 1;
-                if (filters.Matches(issue, lowerBound))
-                    yield return id;
+                if (!filters.Matches(issue, lowerBound, openStatusIds))
+                    continue;
+
+                var details = await DetailsAsync(id, cancellation);
+                if (filters.Matches(details, lowerBound, openStatusIds))
+                    yield return details;
             }
         }
     }
 
-    public async Task<JsonElement> DetailsAsync(int id, CancellationToken cancellation)
+    private async Task<HashSet<int>> OpenStatusIdsAsync(CancellationToken cancellation)
+    {
+        var response = await api.SendAsync(HttpMethod.Get, "issue_statuses.json", cancellation);
+        var ids = new HashSet<int>();
+        foreach (var status in response.GetProperty("issue_statuses").EnumerateArray())
+            if (!status.GetProperty("is_closed").GetBoolean())
+                ids.Add(status.GetProperty("id").GetInt32());
+        return ids;
+    }
+
+    private async Task<JsonElement> DetailsAsync(int id, CancellationToken cancellation)
     {
         var response = await api.SendAsync(HttpMethod.Get, $"issues/{id}.json?include=journals", cancellation);
         var issue = response.GetProperty("issue");

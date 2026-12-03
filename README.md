@@ -25,7 +25,8 @@ dotnet src/bin/Release/net10.0/RedmineToGitHub.dll sync --config /path/to/config
 
 ## 取り込み範囲
 
-- `filters` は毎回適用する AND 条件です。`project_id`、`fixed_version_id`、`tracker_id`、`status_id` はそれぞれ Redmine 上の正の ID を指定します。ステータス省略時はオープン・クローズ両方が対象です。
+- `filters` は毎回適用する AND 条件です。`project_id`、`fixed_version_id`、`tracker_id` はそれぞれ Redmine 上の正の ID を指定します。
+- `status_id` には個別ステータスの正の ID、または Redmine の「未完了」全体を対象にする `"open"` を指定できます。たとえば `"filters": { "status_id": "open" }` と指定します。`"open"` の場合は Redmine のステータス一覧 API で未完了のステータスを確認します。`status_id` を省略すると未完了・完了の両方が対象です。
 - `created_from`、`created_to`、`updated_from`、`updated_to` は境界値を含みます。タイムゾーン付き ISO 8601 を使用してください。対象条件に合う親課題の Journal を取り込みます。
 - **初回**は継続フィルタか `initial.updated_since` の少なくとも一方を指定します。両方を指定したときは積集合が対象です。
 - **次回以降**は継続フィルタと前回成功した実行の開始時刻を使います。開始時刻の直前 1 分を重ねて取得し、重複は状態で除きます。実行環境と Redmine の時計は同期して運用してください。

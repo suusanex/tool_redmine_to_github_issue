@@ -94,23 +94,48 @@ internal sealed class TimestampConverter : JsonConverter<Timestamp>
         writer.WriteStringValue(timestamp.Value);
 }
 
+[JsonConverter(typeof(StatusFilterConverter))]
+internal readonly record struct StatusFilter(int? Id);
+
+internal sealed class StatusFilterConverter : JsonConverter<StatusFilter>
+{
+    public override StatusFilter Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.String && reader.ValueTextEquals("open"))
+            return new StatusFilter(null);
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var id) && id > 0)
+            return new StatusFilter(id);
+        throw new JsonException("status_id must be a positive integer or \"open\".");
+    }
+
+    public override void Write(Utf8JsonWriter writer, StatusFilter filter, JsonSerializerOptions options)
+    {
+        if (filter.Id is int id)
+            writer.WriteNumberValue(id);
+        else
+            writer.WriteStringValue("open");
+    }
+}
+
 internal sealed record Filters
 {
     public int? ProjectId { get; init; }
     public int? FixedVersionId { get; init; }
     public int? TrackerId { get; init; }
-    public int? StatusId { get; init; }
+    public StatusFilter? StatusId { get; init; }
     public Timestamp? CreatedFrom { get; init; }
     public Timestamp? CreatedTo { get; init; }
     public Timestamp? UpdatedFrom { get; init; }
     public Timestamp? UpdatedTo { get; init; }
 
-    public bool HasScope => Fields.Any(filter => filter.Id.HasValue) ||
+    public bool OpenOnly => StatusId is { Id: null };
+
+    public bool HasScope => OpenOnly || Fields.Any(filter => filter.Id.HasValue) ||
         CreatedFrom.HasValue || CreatedTo.HasValue || UpdatedFrom.HasValue || UpdatedTo.HasValue;
 
     private (string Api, string Json, int? Id)[] Fields =>
         [("project_id", "project", ProjectId), ("fixed_version_id", "fixed_version", FixedVersionId),
-         ("tracker_id", "tracker", TrackerId), ("status_id", "status", StatusId)];
+         ("tracker_id", "tracker", TrackerId), ("status_id", "status", StatusId?.Id)];
 
     public void Validate()
     {
@@ -122,7 +147,7 @@ internal sealed record Filters
     public DateTimeOffset? UpdatedLowerBound(DateTimeOffset? lowerBound) =>
         UpdatedFrom?.Value > lowerBound || lowerBound is null ? UpdatedFrom?.Value : lowerBound;
 
-    public bool Matches(JsonElement issue, DateTimeOffset? lowerBound)
+    public bool Matches(JsonElement issue, DateTimeOffset? lowerBound, IReadOnlySet<int>? openStatusIds)
     {
         foreach (var (_, property, id) in Fields)
         {
@@ -130,6 +155,10 @@ internal sealed record Filters
                 field.ValueKind != JsonValueKind.Object || field.GetProperty("id").GetInt32() != id))
                 return false;
         }
+
+        if (openStatusIds is not null && (!issue.TryGetProperty("status", out var status) ||
+            status.ValueKind != JsonValueKind.Object || !openStatusIds.Contains(status.GetProperty("id").GetInt32())))
+            return false;
 
         var created = issue.GetProperty("created_on").GetDateTimeOffset();
         var updated = issue.GetProperty("updated_on").GetDateTimeOffset();
@@ -172,7 +201,9 @@ internal sealed record Filters
         foreach (var (api, _, id) in Fields)
             if (id.HasValue)
                 Filter(api, "=", id.Value.ToString(CultureInfo.InvariantCulture));
-        if (!StatusId.HasValue)
+        if (OpenOnly)
+            Filter("status_id", "o");
+        else if (!StatusId.HasValue)
             Filter("status_id", "*");
         DateFilter("created_on", CreatedFrom?.Value, CreatedTo?.Value);
         DateFilter("updated_on", UpdatedLowerBound(lowerBound), UpdatedTo?.Value);
