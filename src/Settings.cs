@@ -183,6 +183,7 @@ internal sealed record Filters
     public int? ProjectId { get; init; }
     public int? FixedVersionId { get; init; }
     public int? TrackerId { get; init; }
+    public int? AssignedToId { get; init; }
     public StatusFilter? StatusId { get; init; }
     public Timestamp? CreatedFrom { get; init; }
     public Timestamp? CreatedTo { get; init; }
@@ -196,7 +197,8 @@ internal sealed record Filters
 
     private (string Api, string Json, int? Id)[] Fields =>
         [("project_id", "project", ProjectId), ("fixed_version_id", "fixed_version", FixedVersionId),
-         ("tracker_id", "tracker", TrackerId), ("status_id", "status", StatusId?.Id)];
+         ("tracker_id", "tracker", TrackerId), ("status_id", "status", StatusId?.Id),
+         ("assigned_to_id", "assigned_to", AssignedToId)];
 
     public void Validate()
     {

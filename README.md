@@ -49,6 +49,7 @@ Redmine の優先度を GitHub Issue の単一選択フィールドに同期す�
 ## 取り込み範囲
 
 - `filters` は毎回適用する AND 条件です。`project_id`、`fixed_version_id`、`tracker_id` はそれぞれ Redmine 上の正の ID を指定します。
+- `assigned_to_id` には Redmine の担当者の正の数値 ID を指定します。たとえば `"assigned_to_id": 42` で、その担当者の課題に絞ります。省略または `null` の場合は担当者で絞り込みません。
 - `status_id` には個別ステータスの正の ID、または Redmine の「未完了」全体を対象にする `"open"` を指定できます。たとえば `"filters": { "status_id": "open" }` と指定します。`"open"` の場合は Redmine のステータス一覧 API で未完了のステータスを確認します。`status_id` を省略すると未完了・完了の両方が対象です。
 - `created_from`、`created_to`、`updated_from`、`updated_to` は境界値を含みます。タイムゾーン付き ISO 8601 を使用してください。対象条件に合う親課題の Journal を取り込みます。
 - **初回**は継続フィルタか `initial.updated_since` の少なくとも一方を指定します。両方を指定したときは積集合が対象です。

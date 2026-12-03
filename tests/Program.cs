@@ -33,6 +33,7 @@ try
     var honorUpdatedFilter = false;
     var invalidRedmineResponse = false;
     var expectedStatusOperator = "*";
+    int? expectedAssigneeId = null;
     var statusListCalls = 0;
     int? rescanTicketDetailStatus = null;
     var priorityWrites = 0;
@@ -64,6 +65,11 @@ try
             Check(request.Query["v[status_id][]"] == "7", "numeric status filter");
         Check(request.Query["op[project_id]"] == "=" && request.Query["v[project_id][]"] == "4", "server project filter");
         Check(request.Query["op[tracker_id]"] == "=" && request.Query["v[tracker_id][]"] == "5", "server tracker filter");
+        if (expectedAssigneeId is int assigneeId)
+            Check(request.Query["op[assigned_to_id]"] == "=" &&
+                request.Query["v[assigned_to_id][]"] == assigneeId.ToString(), "server assignee filter");
+        else
+            Check(!request.Query.ContainsKey("op[assigned_to_id]"), "omitted assignee does not filter Redmine");
         Check(request.Query["op[issue_id]"] == ">=", "ID continuation");
         var firstId = int.Parse(request.Query["v[issue_id][]"].ToString());
         listCalls++;
@@ -380,12 +386,29 @@ try
     Check(priorityWrites == 3 && remote[0].Priority == "P2",
         "incremental sync updates a changed priority exactly once");
 
-    filters["assigned_to_id"] = 42;
+    expectedAssigneeId = 42;
+    filters["assigned_to_id"] = expectedAssigneeId;
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    source[0].AssignedToId = 42;
+    source[0].Subject = "Assigned ticket";
+    source[1].AssignedToId = 7;
+    source[3].AssignedToId = 42;
+    source[3].Subject = "No longer assigned on detail read";
+    source[3].UnassignedInDetail = true;
+    detailReads.Clear();
+    var assigneePlan = await RunAsync(0, "--rescan", "--dry-run");
+    Check(detailReads.SequenceEqual([1, 4]) && assigneePlan.Contains("Would update issue for Redmine #1") &&
+        !assigneePlan.Contains("Would update issue for Redmine #4"),
+        "assignee filter skips other and unassigned tickets and rechecks the assignee in details");
+
+    filters.Remove("assigned_to_id");
+    expectedAssigneeId = null;
+    filters["unknown_filter"] = 42;
     await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
     var unknownFilter = await RunAsync(1, "--dry-run");
-    Check(unknownFilter.Contains("Configuration JSON error") && unknownFilter.Contains("assigned_to_id"),
+    Check(unknownFilter.Contains("Configuration JSON error") && unknownFilter.Contains("unknown_filter"),
         "unknown filter is identified in the configuration error");
-    filters.Remove("assigned_to_id");
+    filters.Remove("unknown_filter");
     await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
 
     invalidRedmineResponse = true;
@@ -458,6 +481,8 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
     public string? Version { get; set; }
     public Dictionary<int, object?> CustomFields { get; } = [];
     public int PriorityId { get; set; } = 2;
+    public int? AssignedToId { get; set; }
+    public bool UnassignedInDetail { get; set; }
     public DateTimeOffset Updated { get; set; } = updated;
     public List<Journal> History { get; } = journals;
 
@@ -472,6 +497,9 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
         tracker = new { id = trackerId, name = "Task" },
         status = new { id = statusOverride ?? StatusId, name = "Example status" },
         priority = new { id = PriorityId, name = "Example priority" },
+        assigned_to = AssignedToId is int assigneeId && !(includeJournals && UnassignedInDetail)
+            ? new { id = assigneeId, name = "Example assignee" }
+            : null,
         created_on = created,
         updated_on = Updated,
         journals = includeJournals ? History.Select(journal => new

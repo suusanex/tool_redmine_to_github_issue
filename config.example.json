@@ -9,6 +9,7 @@
   "state_path": "sync.state.json",
   "filters": {
     "project_id": 42,
+    "assigned_to_id": null,
     "created_from": "2025-01-01T00:00:00Z"
   },
   "initial": {
