@@ -31,7 +31,7 @@ internal sealed record Settings
             PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
             UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
         };
-        var settings = JsonSerializer.Deserialize<Settings>(File.ReadAllText(path), options)
+        var settings = JsonInput.Read<Settings>(path, "Configuration", options)
             ?? throw new SyncException("Configuration must be a JSON object.");
         if (settings.Repository is null || !Regex.IsMatch(settings.Repository, @"\A[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\z") ||
             settings.Repository.Split('/')[1] is "." or "..")
@@ -74,6 +74,32 @@ internal sealed record Settings
         return !string.IsNullOrWhiteSpace(value) && !value.Any(char.IsControl)
             ? value
             : throw new SyncException("A configured credential environment variable is missing or invalid.");
+    }
+}
+
+internal static class JsonInput
+{
+    public static T? Read<T>(string path, string source, JsonSerializerOptions? options = null)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<T>(File.ReadAllText(path), options);
+        }
+        catch (JsonException e)
+        {
+            if (e.Message.Contains(" Path: ", StringComparison.Ordinal))
+                throw new SyncException($"{source} JSON error. {e.Message}");
+
+            var location = e.Path is { Length: > 0 } jsonPath ? $" at {jsonPath}" : "";
+            var position = e.LineNumber is long line && e.BytePositionInLine is long offset
+                ? $" (line {line + 1}, byte {offset + 1})"
+                : "";
+            throw new SyncException($"{source} JSON error{location}{position}. {e.Message}");
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            throw new SyncException($"{source} file could not be read ({e.GetType().Name}).");
+        }
     }
 }
 

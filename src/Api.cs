@@ -16,17 +16,33 @@ internal sealed class Api(Uri baseUrl, HttpClient client, string service)
         if (payload is not null)
             request.Content = JsonContent.Create(payload);
 
-        using var response = await client.SendAsync(request, cancellation);
-        if (!response.IsSuccessStatusCode)
-            throw new ApiException(service, method, response.StatusCode);
-        await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
-        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
-        return document.RootElement.Clone();
+        var endpoint = $"{service} {method} {path.Split('?', 2)[0]}";
+        try
+        {
+            using var response = await client.SendAsync(request, cancellation);
+            if (!response.IsSuccessStatusCode)
+                throw new ApiException(endpoint, response.StatusCode);
+            await using var stream = await response.Content.ReadAsStreamAsync(cancellation);
+            using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellation);
+            return document.RootElement.Clone();
+        }
+        catch (JsonException e)
+        {
+            throw new SyncException($"{endpoint} returned invalid JSON at line {e.LineNumber + 1}, byte {e.BytePositionInLine + 1}.");
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            throw new SyncException($"{endpoint} timed out.");
+        }
+        catch (HttpRequestException e)
+        {
+            throw new SyncException($"{endpoint} request failed ({e.HttpRequestError}).");
+        }
     }
 }
 
-internal sealed class ApiException(string service, HttpMethod method, HttpStatusCode status)
-    : Exception($"{service} {method} returned HTTP {(int)status}.")
+internal sealed class ApiException(string endpoint, HttpStatusCode status)
+    : Exception($"{endpoint} returned HTTP {(int)status}.")
 {
     // Response codes indicating rejection before creation. Treat other write failures as ambiguous.
     public bool Rejected => status is HttpStatusCode.BadRequest or HttpStatusCode.Unauthorized

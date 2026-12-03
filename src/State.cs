@@ -36,7 +36,7 @@ internal sealed class StateStore(string path, bool dryRun)
     {
         if (!File.Exists(path))
             return new SyncState { Destination = destination };
-        var state = JsonSerializer.Deserialize<SyncState>(File.ReadAllText(path));
+        var state = JsonInput.Read<SyncState>(path, "Sync state");
         if (state is null || state.Destination != destination)
             throw new SyncException("State belongs to another source or destination, or is invalid.");
         if (state.Issues is null || state.Issues.Any(pair => pair.Key <= 0 ||

@@ -31,6 +31,7 @@ try
     var commentFailure = "";
     var listCalls = 0;
     var honorUpdatedFilter = false;
+    var invalidRedmineResponse = false;
     var expectedStatusOperator = "*";
     var statusListCalls = 0;
     int? rescanTicketDetailStatus = null;
@@ -53,6 +54,9 @@ try
     });
     app.MapGet("/redmine/issues.json", (HttpRequest request) =>
     {
+        if (invalidRedmineResponse)
+            return Results.Text("<html>private response</html>", "text/html");
+
         Check(request.Headers["X-Redmine-API-Key"] == "redmine-test-key", "Redmine authentication");
         Check(request.Query["sort"] == "id:asc", "stable sort");
         Check(request.Query["op[status_id]"] == expectedStatusOperator, "Redmine status operator");
@@ -375,6 +379,23 @@ try
     await RunAsync(0);
     Check(priorityWrites == 3 && remote[0].Priority == "P2",
         "incremental sync updates a changed priority exactly once");
+
+    filters["assigned_to_id"] = 42;
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    var unknownFilter = await RunAsync(1, "--dry-run");
+    Check(unknownFilter.Contains("Configuration JSON error") && unknownFilter.Contains("assigned_to_id"),
+        "unknown filter is identified in the configuration error");
+    filters.Remove("assigned_to_id");
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+
+    invalidRedmineResponse = true;
+    var invalidResponse = await RunAsync(1, "--dry-run");
+    Check(invalidResponse.Contains("Redmine GET issues.json returned invalid JSON") &&
+        !invalidResponse.Contains("private response"), "invalid response identifies the endpoint without logging its body");
+
+    await File.WriteAllTextAsync(state, "{");
+    var invalidState = await RunAsync(1, "--dry-run");
+    Check(invalidState.Contains("Sync state JSON error"), "malformed state is identified before contacting Redmine");
     Console.WriteLine("Integration smoke tests passed.");
 
     async Task<string> RunAsync(int expectedExit, params string[] flags)
@@ -394,9 +415,10 @@ try
         var error = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync();
         var stdout = await output;
+        var stderr = await error;
         Check(process.ExitCode == expectedExit,
-            $"expected exit {expectedExit}, got {process.ExitCode}: {stdout}{await error}");
-        return stdout;
+            $"expected exit {expectedExit}, got {process.ExitCode}: {stdout}{stderr}");
+        return expectedExit == 0 ? stdout : stderr;
     }
 }
 finally
