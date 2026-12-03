@@ -11,6 +11,8 @@ internal sealed record Settings
     [JsonPropertyName("github_api_url")]
     public Uri GitHubApiUrl { get; init; } = new("https://api.github.com/");
     public required string Repository { get; init; }
+    [JsonPropertyName("github_labels")]
+    public string[] GitHubLabels { get; init; } = [];
     public string RedmineKeyEnv { get; init; } = "REDMINE_API_KEY";
     [JsonPropertyName("github_token_env")]
     public string GitHubTokenEnv { get; init; } = "GITHUB_TOKEN";
@@ -31,6 +33,8 @@ internal sealed record Settings
         if (settings.Repository is null || !Regex.IsMatch(settings.Repository, @"\A[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\z") ||
             settings.Repository.Split('/')[1] is "." or "..")
             throw new SyncException("repository must be owner/name.");
+        if (settings.GitHubLabels is null || settings.GitHubLabels.Any(string.IsNullOrWhiteSpace))
+            throw new SyncException("github_labels must be an array of nonempty label names.");
         if (settings.Filters is null || settings.Initial is null || settings.Templates is null)
             throw new SyncException("filters, initial and templates must be objects.");
         if (string.IsNullOrWhiteSpace(settings.StatePath) ||

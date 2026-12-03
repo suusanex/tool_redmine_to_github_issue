@@ -17,6 +17,12 @@ dotnet src/bin/Release/net10.0/RedmineToGitHub.dll sync --config /path/to/config
 
 実行は一回の同期で終了します。定期実行には外部のスケジューラを使用し、同じ Redmine と GitHub の組み合わせは一つの状態ファイルで運用してください。実行中は状態ファイルと同じディレクトリの `.lock` ファイルを排他使用します。実行ファイルを配布する場合は `dotnet publish src/RedmineToGitHub.csproj -c Release -o publish` で発行できます。
 
+## GitHub ラベル
+
+新規 Issue に共通のラベルを付けるには、設定ファイルの `github_labels` にラベル名の配列を指定します。たとえば `"github_labels": ["redmine", "bug"]` とすると、作成時に両方のラベルを指定します。省略または空配列 `[]` の場合は、ラベル指定なしで作成します。設定は新規作成時のみ適用されます。
+
+ラベルは対象リポジトリに事前に用意し、対象リポジトリへの push 権限を持つユーザーのトークンを使用してください。[GitHub REST API の Issue 作成](https://docs.github.com/en/rest/issues/issues#create-an-issue)
+
 ## 取り込み範囲
 
 - `filters` は毎回適用する AND 条件です。`project_id`、`fixed_version_id`、`tracker_id`、`status_id` はそれぞれ Redmine 上の正の ID を指定します。ステータス省略時はオープン・クローズ両方が対象です。

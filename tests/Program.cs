@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
@@ -68,7 +69,7 @@ try
             issueFailure = "";
             return Results.UnprocessableEntity();
         }
-        var issue = new GitHubIssue(remote.Count + 1, payload.Title!, payload.Body);
+        var issue = new GitHubIssue(remote.Count + 1, payload.Title!, payload.Body) { Labels = payload.Labels };
         remote.Add(issue);
         if (issueFailure == "disconnect")
         {
@@ -108,6 +109,7 @@ try
         redmine_url = address + "/redmine",
         github_api_url = address,
         repository = "demo/sync",
+        github_labels = new[] { "redmine", "要確認" },
         filters = new { project_id = 4, tracker_id = 5, created_from = now.AddYears(-2) },
         initial = new { updated_since = now.AddDays(-1) },
         templates = new { issue_title = "{subject} (#{id})" }
@@ -131,6 +133,8 @@ try
     Check(remote.Count == 1 && remote[0].Comments.Count == 1, "issue recovery and ambiguous comment");
     await RunAsync(0);
     Check(remote.Count == 2 && remote[0].Comments.Count == 2, "comment recovery without duplicate");
+    Check(remote.All(issue => issue.Labels?.SequenceEqual(["redmine", "要確認"]) == true),
+        "issue creation sends configured label names");
     Check(remote[0].Title == "Ticket 1 (#1)" && remote[0].Comments[1].Contains("status_id"), "external template and attribute history");
     using var checkpoint = JsonDocument.Parse(File.ReadAllText(state));
     var firstCheckpoint = checkpoint.RootElement.GetProperty("Checkpoint").GetDateTimeOffset();
@@ -160,10 +164,14 @@ try
 
     using var stateBeforeRescan = JsonDocument.Parse(File.ReadAllText(state));
     var beforeRescan = stateBeforeRescan.RootElement.GetProperty("Checkpoint").GetString();
+    var configWithoutLabels = JsonNode.Parse(await File.ReadAllTextAsync(config))!.AsObject();
+    configWithoutLabels.Remove("github_labels");
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
     await RunAsync(0, "--rescan");
     using var afterRescan = JsonDocument.Parse(File.ReadAllText(state));
     Check(afterRescan.RootElement.GetProperty("Checkpoint").GetString() == beforeRescan, "rescan preserves delta cursor");
     Check(remote.Count == 3 && remote[2].Title == "Ticket 4 (#4)", "rescan imports previously outside the initial bound");
+    Check(remote[2].Labels is null, "issue creation omits labels when the setting is absent");
 
     writesBefore = writes;
     await RunAsync(0);
@@ -209,7 +217,7 @@ static void Check(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
-internal sealed record Payload(string Body, string? Title);
+internal sealed record Payload(string Body, string? Title, string[]? Labels);
 
 internal sealed class GitHubIssue(int number, string title, string body)
 {
@@ -217,6 +225,7 @@ internal sealed class GitHubIssue(int number, string title, string body)
     public string Title { get; set; } = title;
     public string Body { get; set; } = body;
     public string State { get; set; } = "open";
+    public string[]? Labels { get; init; }
     public List<string> Comments { get; } = [];
 }
 

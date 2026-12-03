@@ -55,7 +55,7 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
                         throw new SyncException($"Rendered title for Redmine #{id} must be 1–256 characters.");
                     await WriteAsync(state, new(id, null), async () =>
                     {
-                        var created = await github.CreateIssueAsync(title, body, cancellation);
+                        var created = await github.CreateIssueAsync(title, body, settings.GitHubLabels, cancellation);
                         imported = new ImportedIssue(created, []);
                         state.Issues.Add(id, imported);
                     });

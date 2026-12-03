@@ -104,9 +104,10 @@ internal sealed class GitHubApi(Api api, string repository)
         return markers;
     }
 
-    public async Task<int> CreateIssueAsync(string title, string body, CancellationToken cancellation)
+    public async Task<int> CreateIssueAsync(string title, string body, string[] labels, CancellationToken cancellation)
     {
-        var issue = await api.SendAsync(HttpMethod.Post, issues, cancellation, new { title, body });
+        object payload = labels.Length == 0 ? new { title, body } : new { title, body, labels };
+        var issue = await api.SendAsync(HttpMethod.Post, issues, cancellation, payload);
         var number = issue.GetProperty("number").GetInt32();
         return number > 0 ? number : throw new SyncException("GitHub returned an invalid issue number.");
     }
