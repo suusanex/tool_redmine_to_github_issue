@@ -8,9 +8,11 @@ namespace RedmineToGitHub;
 internal sealed class Api(Uri baseUrl, HttpClient client, string service)
 {
     public async Task<JsonElement> SendAsync(
-        HttpMethod method, string path, CancellationToken cancellation, object? payload = null)
+        HttpMethod method, string path, CancellationToken cancellation, object? payload = null, string? apiVersion = null)
     {
         using var request = new HttpRequestMessage(method, new Uri(baseUrl, path));
+        if (apiVersion is not null)
+            request.Headers.Add("X-GitHub-Api-Version", apiVersion);
         if (payload is not null)
             request.Content = JsonContent.Create(payload);
 
@@ -87,6 +89,7 @@ internal sealed class RedmineApi(Api api, Filters filters)
 
 internal sealed class GitHubApi(Api api, string repository)
 {
+    private const string IssueFieldsApiVersion = "2026-03-10";
     private readonly string issues = $"repos/{repository}/issues";
     private Dictionary<string, int>? issueMarkers;
 
@@ -146,6 +149,33 @@ internal sealed class GitHubApi(Api api, string repository)
         if (comment.GetProperty("id").GetInt64() <= 0)
             throw new SyncException("GitHub returned an invalid comment ID.");
     }
+
+    public async Task<bool> SyncPriorityAsync(
+        int number, long fieldId, string option, bool dryRun, CancellationToken cancellation)
+    {
+        var path = $"{issues}/{number}";
+        var fieldsPath = $"{path}/issue-field-values?per_page=100";
+        var current = await api.SendAsync(HttpMethod.Get, fieldsPath, cancellation,
+            apiVersion: IssueFieldsApiVersion);
+        if (HasPriority(current, fieldId, option))
+            return false;
+
+        if (!dryRun)
+        {
+            await api.SendAsync(HttpMethod.Patch, path, cancellation,
+                new { issue_field_values = new[] { new { field_id = fieldId, value = option } } }, IssueFieldsApiVersion);
+            var updated = await api.SendAsync(HttpMethod.Get, fieldsPath, cancellation,
+                apiVersion: IssueFieldsApiVersion);
+            if (!HasPriority(updated, fieldId, option))
+                throw new SyncException($"GitHub did not confirm the priority update on issue #{number}.");
+        }
+        return true;
+    }
+
+    private static bool HasPriority(JsonElement fields, long fieldId, string option) =>
+        fields.EnumerateArray().Any(field => field.GetProperty("issue_field_id").GetInt64() == fieldId &&
+            field.TryGetProperty("single_select_option", out var selection) &&
+            selection.ValueKind == JsonValueKind.Object && selection.GetProperty("name").GetString() == option);
 
     private async IAsyncEnumerable<JsonElement> PagesAsync(string path,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)

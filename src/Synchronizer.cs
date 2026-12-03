@@ -66,6 +66,17 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
                 updates++;
             }
 
+            if (settings.GitHubPriority is { } priority &&
+                issue.TryGetProperty("priority", out var sourcePriority) && sourcePriority.ValueKind == JsonValueKind.Object &&
+                sourcePriority.TryGetProperty("id", out var priorityId) &&
+                priority.Mapping.TryGetValue(priorityId.GetInt32(), out var option))
+            {
+                // The issue is recorded before updating its priority. Retries compare the remote value.
+                if (imported is null || await github.SyncPriorityAsync(
+                    imported.Number, priority.FieldId, option, options.DryRun, cancellation))
+                    Console.WriteLine($"{Verb} set priority for Redmine #{id}");
+            }
+
             foreach (var journal in history)
             {
                 var journalId = journal.GetProperty("id").GetInt32();

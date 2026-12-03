@@ -13,6 +13,8 @@ internal sealed record Settings
     public required string Repository { get; init; }
     [JsonPropertyName("github_labels")]
     public string[] GitHubLabels { get; init; } = [];
+    [JsonPropertyName("github_priority")]
+    public GitHubPriority? GitHubPriority { get; init; }
     public string RedmineKeyEnv { get; init; } = "REDMINE_API_KEY";
     [JsonPropertyName("github_token_env")]
     public string GitHubTokenEnv { get; init; } = "GITHUB_TOKEN";
@@ -49,6 +51,7 @@ internal sealed record Settings
         settings.Filters.Validate();
         settings.Templates.Validate();
         settings.ImportFields?.Validate();
+        settings.GitHubPriority?.Validate();
         return settings with
         {
             RedmineUrl = ApiBase(settings.RedmineUrl),
@@ -89,6 +92,19 @@ internal sealed record ImportFields
     }
 
     private static bool ValidName(string? name) => !string.IsNullOrWhiteSpace(name) && !name.Any(char.IsControl);
+}
+
+internal sealed record GitHubPriority
+{
+    public required long FieldId { get; init; }
+    public required Dictionary<int, string> Mapping { get; init; }
+
+    public void Validate()
+    {
+        if (FieldId <= 0 || Mapping is null || Mapping.Count == 0 ||
+            Mapping.Any(entry => entry.Key <= 0 || string.IsNullOrWhiteSpace(entry.Value)))
+            throw new SyncException("github_priority requires a positive field_id and a mapping from positive Redmine priority IDs to GitHub option names.");
+    }
 }
 
 internal sealed record Initial

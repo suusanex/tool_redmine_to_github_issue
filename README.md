@@ -25,6 +25,27 @@ dotnet src/bin/Release/net10.0/RedmineToGitHub.dll sync --config /path/to/config
 
 ラベルは対象リポジトリに事前に用意し、対象リポジトリへの push 権限を持つユーザーのトークンを使用してください。[GitHub REST API の Issue 作成](https://docs.github.com/en/rest/issues/issues#create-an-issue)
 
+## GitHub Issue の優先度
+
+Redmine の優先度を GitHub Issue の単一選択フィールドに同期するには、設定ファイルに `github_priority` を追加します。`field_id` は GitHub Issue フィールドの数値 ID、`mapping` のキーは Redmine の優先度 ID、値は GitHub の選択肢名です。
+
+```json
+"github_priority": {
+  "field_id": 123,
+  "mapping": {
+    "3": "P2",
+    "4": "P1",
+    "5": "緊急"
+  }
+}
+```
+
+対象リポジトリの所有者側で Issue フィールドと選択肢を作成し、対象リポジトリへの push 権限を持つユーザーのトークンを使います。[GitHub Issue フィールドの管理](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/managing-issue-fields)・[Issue フィールド値の REST API](https://docs.github.com/en/rest/issues/issue-field-values)
+
+`field_id` と選択肢名は、所有者に応じて GitHub の Issue フィールド一覧 API で確認できます。[組織アカウント](https://docs.github.com/en/rest/orgs/issue-fields#list-issue-fields-for-an-organization)・[個人アカウント](https://docs.github.com/en/rest/users/issue-fields#list-issue-fields)
+
+同期対象になった課題について、新規・既存の Issue の優先度を対応表の値にそろえます。GitHub で手動変更した優先度も、その課題が次回の同期対象になった際に対応表の値に戻ります。設定の省略時や `null` の場合、または Redmine の優先度 ID が対応表にない場合は、GitHub 上の優先度をそのままにします。過去に取り込んだ課題へまとめて適用するには、対象範囲を確認して `--rescan` を使います。
+
 ## 取り込み範囲
 
 - `filters` は毎回適用する AND 条件です。`project_id`、`fixed_version_id`、`tracker_id` はそれぞれ Redmine 上の正の ID を指定します。

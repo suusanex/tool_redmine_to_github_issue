@@ -34,6 +34,8 @@ try
     var expectedStatusOperator = "*";
     var statusListCalls = 0;
     int? rescanTicketDetailStatus = null;
+    var priorityWrites = 0;
+    var failAfterPriorityWrite = false;
     string? requestedUpdatedLowerBound = null;
 
     app.MapGet("/redmine/issue_statuses.json", () =>
@@ -110,6 +112,20 @@ try
     });
     app.MapPatch("/repos/demo/sync/issues/{number:int}", (int number, JsonElement payload) =>
     {
+        if (payload.TryGetProperty("issue_field_values", out var fields))
+        {
+            Check(payload.EnumerateObject().Count() == 1 && fields.GetArrayLength() == 1 &&
+                fields[0].GetProperty("field_id").GetInt64() == 123, "only the priority field is updated");
+            remote.Single(issue => issue.Number == number).Priority = fields[0].GetProperty("value").GetString();
+            priorityWrites++;
+            if (failAfterPriorityWrite)
+            {
+                failAfterPriorityWrite = false;
+                return Results.StatusCode(503);
+            }
+            return Results.Json(new { number });
+        }
+
         contentWrites++;
         Check(payload.EnumerateObject().Count() == 2 && payload.TryGetProperty("title", out _) &&
             payload.TryGetProperty("body", out _), "content update only sends title and body");
@@ -126,6 +142,15 @@ try
     app.MapGet("/repos/demo/sync/issues/{number:int}/comments", (int number) =>
         Results.Json(remote.Single(issue => issue.Number == number).Comments
             .Select((body, index) => new { body, id = index + 1 })));
+    app.MapGet("/repos/demo/sync/issues/{number:int}/issue-field-values", (int number, HttpRequest request) =>
+    {
+        Check(request.Headers["X-GitHub-Api-Version"] == "2026-03-10", "issue fields API version");
+        var priority = remote.Single(issue => issue.Number == number).Priority;
+        return Results.Json(priority is null ? [] : new[]
+        {
+            new { issue_field_id = 123, single_select_option = new { name = priority } }
+        });
+    });
     app.MapPost("/repos/demo/sync/issues/{number:int}/comments", (int number, Payload payload) =>
     {
         writes++;
@@ -321,6 +346,35 @@ try
     updatesBefore = contentWrites;
     await RunAsync(0, "--rescan");
     Check(contentWrites == updatesBefore, "retry of an applied update and unchanged rescan do not PATCH");
+
+    filters.Remove("status_id");
+    filters["created_from"] = now.AddYears(-4);
+    expectedStatusOperator = "*";
+    configWithoutLabels["github_priority"] = JsonSerializer.SerializeToNode(new
+    {
+        field_id = 123,
+        mapping = new Dictionary<int, string> { [3] = "P2", [4] = "緊急" }
+    });
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    source[0].PriorityId = 4;
+    source[1].PriorityId = 3;
+    remote[1].Priority = "Manual priority";
+    await RunAsync(0, "--rescan", "--dry-run");
+    Check(priorityWrites == 0 && remote.Count == 3, "priority dry-run does not write issues or fields");
+    failAfterPriorityWrite = true;
+    await RunAsync(1, "--rescan");
+    Check(priorityWrites == 1 && remote[0].Priority == "緊急", "priority write accepted before API failure");
+    await RunAsync(0, "--rescan");
+    Check(priorityWrites == 2 && remote.Count == 4 && remote[3].Priority == "P2",
+        "retry skips the applied priority and sets priority on a new issue");
+    Check(remote[0].Title == "Redmine 1: Updated subject" && remote[1].Priority == "Manual priority",
+        "priority sync preserves the title and skips unmapped priorities");
+    source[0].PriorityId = 3;
+    source[0].Updated = DateTimeOffset.UtcNow;
+    await RunAsync(0);
+    await RunAsync(0);
+    Check(priorityWrites == 3 && remote[0].Priority == "P2",
+        "incremental sync updates a changed priority exactly once");
     Console.WriteLine("Integration smoke tests passed.");
 
     async Task<string> RunAsync(int expectedExit, params string[] flags)
@@ -365,6 +419,7 @@ internal sealed class GitHubIssue(int number, string title, string body)
     public string Body { get; set; } = body;
     public string State { get; set; } = "open";
     public string? Assignee { get; set; }
+    public string? Priority { get; set; }
     public string[]? Labels { get; init; }
     public List<string> Comments { get; } = [];
 }
@@ -380,6 +435,7 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
     public string Description { get; set; } = "Synthetic issue";
     public string? Version { get; set; }
     public Dictionary<int, object?> CustomFields { get; } = [];
+    public int PriorityId { get; set; } = 2;
     public DateTimeOffset Updated { get; set; } = updated;
     public List<Journal> History { get; } = journals;
 
@@ -393,6 +449,7 @@ internal sealed class Ticket(int id, int projectId, int trackerId, DateTimeOffse
         project = new { id = projectId, name = "Example" },
         tracker = new { id = trackerId, name = "Task" },
         status = new { id = statusOverride ?? StatusId, name = "Example status" },
+        priority = new { id = PriorityId, name = "Example priority" },
         created_on = created,
         updated_on = Updated,
         journals = includeJournals ? History.Select(journal => new

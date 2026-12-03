@@ -3,6 +3,7 @@
   "github_api_url": "https://api.github.com/",
   "repository": "example-owner/example-repo",
   "github_labels": [],
+  "github_priority": null,
   "redmine_key_env": "REDMINE_API_KEY",
   "github_token_env": "GITHUB_TOKEN",
   "state_path": "sync.state.json",
