@@ -38,10 +38,8 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
             var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
             var marker = Marker(id);
             var values = IssueValues(issue, url);
-            var title = Templates.Render(settings.Templates.IssueTitle, values);
+            var title = GitHubTitle(Templates.Render(settings.Templates.IssueTitle, values), id, values);
             var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
-            if (title.Length is < 1 or > 256)
-                throw new SyncException($"Rendered title for Redmine #{id} must be 1–256 characters.");
 
             var history = issue.GetProperty("journals").EnumerateArray()
                 .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
@@ -206,6 +204,30 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
 
     private static string Hash(string value) =>
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    private const int GitHubTitleLimit = 256;
+
+    private static string GitHubTitle(string rendered, int id, Dictionary<string, string> values)
+    {
+        if (rendered.Length < 1)
+            throw new SyncException($"Rendered title for Redmine #{id} must contain at least 1 character.");
+        if (rendered.Length <= GitHubTitleLimit)
+            return rendered;
+
+        var title = TruncateGitHubTitle(rendered);
+        var line = $"- Title: {rendered.ReplaceLineEndings("\n  ")}";
+        values["fields"] = values["fields"].Length == 0 ? line : $"{values["fields"]}\n{line}";
+        return title;
+    }
+
+    private static string TruncateGitHubTitle(string rendered)
+    {
+        const string ellipsis = "…";
+        var keep = GitHubTitleLimit - ellipsis.Length;
+        if (char.IsHighSurrogate(rendered[keep - 1]))
+            keep--;
+        return rendered.AsSpan(0, keep).TrimEnd().ToString() + ellipsis;
+    }
 
     private static string WithMarker(string marker, string body)
     {

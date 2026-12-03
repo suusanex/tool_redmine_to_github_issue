@@ -440,6 +440,37 @@ try
     filters.Remove("unknown_filter");
     await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
 
+    var longSubject = "先頭\n" + new string('あ', 300);
+    source[0].Subject = longSubject;
+    source[0].Updated = DateTimeOffset.UtcNow;
+    var fullTitle = $"Redmine 1: {longSubject}";
+    var longTitleWrites = contentWrites;
+    await RunAsync(0);
+    Check(contentWrites == longTitleWrites + 1 && remote[0].Title.Length == 256 &&
+        remote[0].Title == fullTitle[..255] + "…" &&
+        remote[0].Body.Contains("- CustomerTicket: ACME-42\n- Title: " + fullTitle.ReplaceLineEndings("\n  ")),
+        "titles over 256 characters are truncated for GitHub and the full title is kept with the other fields");
+    await RunAsync(0);
+    Check(contentWrites == longTitleWrites + 1, "truncated title is stable on the next sync");
+
+    var boundarySubject = new string('あ', 243) + "😀" + new string('い', 30);
+    source[0].Subject = boundarySubject;
+    source[0].Updated = DateTimeOffset.UtcNow;
+    fullTitle = $"Redmine 1: {boundarySubject}";
+    await RunAsync(0);
+    Check(fullTitle.Length > 256 && char.IsHighSurrogate(fullTitle[254]) &&
+        remote[0].Title == fullTitle[..254] + "…" && !remote[0].Title.Any(char.IsSurrogate) &&
+        remote[0].Body.Contains("- Title: " + fullTitle),
+        "title truncation does not split a surrogate pair");
+
+    var exactSubject = new string('あ', 256 - "Redmine 1: ".Length);
+    source[0].Subject = exactSubject;
+    source[0].Updated = DateTimeOffset.UtcNow;
+    fullTitle = $"Redmine 1: {exactSubject}";
+    await RunAsync(0);
+    Check(fullTitle.Length == 256 && remote[0].Title == fullTitle && !remote[0].Body.Contains("- Title:"),
+        "a 256-character title is stored as the GitHub title without a body copy");
+
     invalidRedmineResponse = true;
     var invalidResponse = await RunAsync(1, "--dry-run");
     Check(invalidResponse.Contains("Redmine GET issues.json returned invalid JSON") &&
