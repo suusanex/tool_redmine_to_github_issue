@@ -5,7 +5,7 @@ namespace RedmineToGitHub;
 
 internal static class Program
 {
-    private const string Usage = "Usage: redmine-to-github sync --config FILE [--dry-run] [--rescan] [--retry-unconfirmed]";
+    private const string Usage = "Usage: redmine-to-github sync --config FILE [--dry-run] [--rescan] [--diagnostics] [--retry-unconfirmed]";
 
     public static async Task<int> Main(string[] args)
     {
@@ -33,7 +33,8 @@ internal static class Program
             githubClient.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
             githubClient.DefaultRequestHeaders.UserAgent.ParseAdd("redmine-to-github/1.0");
 
-            var redmine = new RedmineApi(new(settings.RedmineUrl, redmineClient, "Redmine"), settings.Filters);
+            var redmine = new RedmineApi(new(settings.RedmineUrl, redmineClient, "Redmine"), settings.Filters,
+                options.Diagnostics ? Console.Error : null);
             var github = new GitHubApi(new(settings.GitHubApiUrl, githubClient, "GitHub"), settings.Repository);
             var sync = new Synchronizer(settings, options, redmine, github);
             await sync.RunAsync(cancellation.Token);
@@ -81,7 +82,7 @@ internal static class Program
                 case "--config" when config is null && i + 1 < args.Length && !args[i + 1].StartsWith("--"):
                     config = args[++i];
                     break;
-                case "--dry-run" or "--rescan" or "--retry-unconfirmed" when flags.Add(args[i]):
+                case "--dry-run" or "--rescan" or "--diagnostics" or "--retry-unconfirmed" when flags.Add(args[i]):
                     break;
                 default:
                     throw new SyncException(Usage);
@@ -90,8 +91,9 @@ internal static class Program
 
         if (string.IsNullOrWhiteSpace(config) || (flags.Contains("--retry-unconfirmed") && flags.Contains("--dry-run")))
             throw new SyncException(Usage);
-        return new(config, flags.Contains("--dry-run"), flags.Contains("--rescan"), flags.Contains("--retry-unconfirmed"));
+        return new(config, flags.Contains("--dry-run"), flags.Contains("--rescan"), flags.Contains("--retry-unconfirmed"),
+            flags.Contains("--diagnostics"));
     }
 }
 
-internal sealed record SyncOptions(string Config, bool DryRun, bool Rescan, bool RetryUnconfirmed);
+internal sealed record SyncOptions(string Config, bool DryRun, bool Rescan, bool RetryUnconfirmed, bool Diagnostics);

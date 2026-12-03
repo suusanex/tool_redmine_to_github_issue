@@ -109,23 +109,44 @@ internal sealed class ApiException(string endpoint, HttpStatusCode status, strin
         or HttpStatusCode.Forbidden or HttpStatusCode.NotFound or HttpStatusCode.UnprocessableEntity;
 }
 
-internal sealed class RedmineApi(Api api, Filters filters)
+internal sealed class RedmineApi(Api api, Filters filters, TextWriter? diagnostics)
 {
     public async IAsyncEnumerable<JsonElement> IssuesAsync(DateTimeOffset? lowerBound,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation)
     {
         if (filters.UpdatedLowerBound(lowerBound) > filters.UpdatedTo?.Value)
+        {
+            diagnostics?.WriteLine("Redmine scan skipped: effective updated lower bound exceeds updated_to.");
             yield break;
+        }
 
         var openStatusIds = filters.OpenOnly ? await OpenStatusIdsAsync(cancellation) : null;
+        if (openStatusIds is not null)
+            diagnostics?.WriteLine($"Redmine open status IDs: {string.Join(", ", openStatusIds.Order())}");
+        var listed = 0;
+        var listMatches = 0;
+        var detailMatches = 0;
         long nextId = 1;
         while (true)
         {
-            var response = await api.SendAsync(HttpMethod.Get,
-                $"issues.json?{filters.Query(nextId, lowerBound)}", cancellation);
+            var path = $"issues.json?{filters.Query(nextId, lowerBound)}";
+            diagnostics?.WriteLine($"Redmine GET {path}");
+            var response = await api.SendAsync(HttpMethod.Get, path, cancellation);
             var page = response.GetProperty("issues");
-            if (page.GetArrayLength() == 0)
+            var returned = page.GetArrayLength();
+            if (diagnostics is not null)
+            {
+                var total = response.TryGetProperty("total_count", out var count) &&
+                    count.ValueKind == JsonValueKind.Number && count.TryGetInt64(out var value)
+                    ? value.ToString(System.Globalization.CultureInfo.InvariantCulture) : "unavailable";
+                diagnostics.WriteLine($"Redmine page: total_count={total}, returned={returned}");
+            }
+            if (returned == 0)
+            {
+                diagnostics?.WriteLine($"Redmine scan: listed={listed}, list matches={listMatches}, detail matches={detailMatches}");
                 yield break;
+            }
+            listed += returned;
 
             foreach (var issue in page.EnumerateArray())
             {
@@ -133,12 +154,21 @@ internal sealed class RedmineApi(Api api, Filters filters)
                 if (id < nextId)
                     throw new SyncException("Redmine did not honor ascending issue ID pagination.");
                 nextId = (long)id + 1;
-                if (!filters.Matches(issue, lowerBound, openStatusIds))
+                if (filters.FirstMismatch(issue, lowerBound, openStatusIds) is { } listMismatch)
+                {
+                    diagnostics?.WriteLine($"Redmine #{id} excluded at list: {listMismatch}");
                     continue;
+                }
+                listMatches++;
 
                 var details = await DetailsAsync(id, cancellation);
-                if (filters.Matches(details, lowerBound, openStatusIds))
-                    yield return details;
+                if (filters.FirstMismatch(details, lowerBound, openStatusIds) is { } detailMismatch)
+                {
+                    diagnostics?.WriteLine($"Redmine #{id} excluded at detail: {detailMismatch}");
+                    continue;
+                }
+                detailMatches++;
+                yield return details;
             }
         }
     }

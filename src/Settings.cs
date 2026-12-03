@@ -210,23 +210,26 @@ internal sealed record Filters
     public DateTimeOffset? UpdatedLowerBound(DateTimeOffset? lowerBound) =>
         UpdatedFrom?.Value > lowerBound || lowerBound is null ? UpdatedFrom?.Value : lowerBound;
 
-    public bool Matches(JsonElement issue, DateTimeOffset? lowerBound, IReadOnlySet<int>? openStatusIds)
+    public string? FirstMismatch(JsonElement issue, DateTimeOffset? lowerBound, IReadOnlySet<int>? openStatusIds)
     {
-        foreach (var (_, property, id) in Fields)
+        foreach (var (filter, property, id) in Fields)
         {
             if (id.HasValue && (!issue.TryGetProperty(property, out var field) ||
                 field.ValueKind != JsonValueKind.Object || field.GetProperty("id").GetInt32() != id))
-                return false;
+                return filter;
         }
 
         if (openStatusIds is not null && (!issue.TryGetProperty("status", out var status) ||
             status.ValueKind != JsonValueKind.Object || !openStatusIds.Contains(status.GetProperty("id").GetInt32())))
-            return false;
+            return "status_id";
 
         var created = issue.GetProperty("created_on").GetDateTimeOffset();
         var updated = issue.GetProperty("updated_on").GetDateTimeOffset();
-        return !(created < CreatedFrom?.Value || created > CreatedTo?.Value ||
-            updated < UpdatedLowerBound(lowerBound) || updated > UpdatedTo?.Value);
+        if (created < CreatedFrom?.Value || created > CreatedTo?.Value)
+            return "created_on";
+        if (updated < UpdatedLowerBound(lowerBound) || updated > UpdatedTo?.Value)
+            return "updated_on";
+        return null;
     }
 
     public string Query(long firstId, DateTimeOffset? lowerBound)

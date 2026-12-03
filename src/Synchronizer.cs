@@ -15,6 +15,9 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         using var stateLock = store.Lock();
         var destination = Hash($"{source}\n{settings.GitHubApiUrl.AbsoluteUri}\n{settings.Repository.ToLowerInvariant()}");
         var state = store.Load(destination);
+        if (options.Diagnostics)
+            Console.Error.WriteLine($"Sync scope: dry-run={options.DryRun}, rescan={options.Rescan}, " +
+                $"checkpoint={state.Checkpoint?.ToString("O") ?? "none"}, recorded issues={state.Issues.Count}");
         var started = DateTimeOffset.UtcNow;
         var lowerBound = state.Checkpoint?.AddMinutes(-1) ?? settings.Initial.UpdatedSince?.Value;
         if (options.Rescan)
@@ -27,6 +30,8 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         var issues = 0;
         var updates = 0;
         var journals = 0;
+        var recorded = 0;
+        var recovered = 0;
         await foreach (var issue in redmine.IssuesAsync(lowerBound, cancellation))
         {
             var id = issue.GetProperty("id").GetInt32();
@@ -41,11 +46,14 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
             var history = issue.GetProperty("journals").EnumerateArray()
                 .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
             ImportedIssue? imported = state.Issues.GetValueOrDefault(id);
-            if (imported is null && await github.FindIssueAsync(marker, cancellation) is { } number)
+            if (imported is not null)
+                recorded++;
+            else if (await github.FindIssueAsync(marker, cancellation) is { } number)
             {
                 imported = await ReadImportedAsync(number, id, cancellation);
                 state.Issues.Add(id, imported);
                 store.Save(state);
+                recovered++;
             }
 
             if (imported is null)
@@ -116,6 +124,8 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
             state.Checkpoint = started;
             store.Save(state);
         }
+        if (options.Diagnostics)
+            Console.Error.WriteLine($"GitHub matching: recorded={recorded}, found by marker={recovered}, new={issues}");
         Console.WriteLine($"{(options.DryRun ? "Planned" : "Added")}: {issues} issue(s), {journals} journal(s). Issue updates: {updates}.");
     }
 
