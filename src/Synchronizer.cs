@@ -34,86 +34,97 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
         var recovered = 0;
         await foreach (var issue in redmine.IssuesAsync(lowerBound, cancellation))
         {
-            var id = issue.GetProperty("id").GetInt32();
-            var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
-            var marker = Marker(id);
-            var values = IssueValues(issue, url);
-            var title = GitHubTitle(Templates.Render(settings.Templates.IssueTitle, values), id, values);
-            var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
-
-            var history = issue.GetProperty("journals").EnumerateArray()
-                .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
-            ImportedIssue? imported = state.Issues.GetValueOrDefault(id);
-            if (imported is not null)
-                recorded++;
-            else if (await github.FindIssueAsync(marker, cancellation) is { } number)
+            int? redmineId = null;
+            int? failingJournal = null;
+            try
             {
-                imported = await ReadImportedAsync(number, id, cancellation);
-                state.Issues.Add(id, imported);
-                store.Save(state);
-                recovered++;
-            }
+                redmineId = issue.GetProperty("id").GetInt32();
+                var id = redmineId.Value;
+                var url = new Uri(settings.RedmineUrl, $"issues/{id}").AbsoluteUri;
+                var marker = Marker(id);
+                var values = IssueValues(issue, url);
+                var title = GitHubTitle(Templates.Render(settings.Templates.IssueTitle, values), id, values);
+                var body = WithMarker(marker, Templates.Render(settings.Templates.IssueBody, values));
 
-            if (imported is null)
-            {
-                await WriteAsync(state, new(id, null), async () =>
+                var history = issue.GetProperty("journals").EnumerateArray()
+                    .OrderBy(journal => journal.GetProperty("id").GetInt32()).ToArray();
+                ImportedIssue? imported = state.Issues.GetValueOrDefault(id);
+                if (imported is not null)
+                    recorded++;
+                else if (await github.FindIssueAsync(marker, cancellation) is { } number)
                 {
-                    var created = await github.CreateIssueAsync(title, body, settings.GitHubLabels, cancellation);
-                    imported = new ImportedIssue(created, []);
+                    imported = await ReadImportedAsync(number, id, cancellation);
                     state.Issues.Add(id, imported);
-                });
-                Console.WriteLine(imported is null
-                    ? $"Would create issue for Redmine #{id}"
-                    : $"Did create issue for Redmine #{id} as GitHub issue #{imported.Number}");
-                issues++;
-            }
-            // An update can be retried by comparing the saved Issue's content again.
-            else if (await github.SyncIssueContentAsync(imported.Number, title, body, options.DryRun, cancellation))
-            {
-                Console.WriteLine($"{Verb} update issue for Redmine #{id}");
-                updates++;
-            }
-
-            if (settings.GitHubPriority is { } priority &&
-                issue.TryGetProperty("priority", out var sourcePriority) && sourcePriority.ValueKind == JsonValueKind.Object &&
-                sourcePriority.TryGetProperty("id", out var sourcePriorityId) &&
-                priority.Mapping.TryGetValue(sourcePriorityId.GetInt32(), out var option))
-            {
-                // The issue is recorded before updating its priority. Retries compare the remote value.
-                try
-                {
-                    if (imported is null || await github.SyncPriorityAsync(
-                        imported.Number, priority.FieldId, option, options.DryRun, cancellation))
-                        Console.WriteLine($"{Verb} set priority for Redmine #{id}");
+                    store.Save(state);
+                    recovered++;
                 }
-                catch (Exception e) when (e is ApiException or SyncException)
+
+                if (imported is null)
                 {
-                    throw new SyncException($"Priority sync failed for Redmine #{id} and GitHub issue #{imported!.Number} " +
-                        $"(Redmine priority ID {sourcePriorityId.GetInt32()}, GitHub field ID {priority.FieldId}). " +
-                        $"Sync stopped. {e.Message}");
+                    await WriteAsync(state, new(id, null), async () =>
+                    {
+                        var created = await github.CreateIssueAsync(title, body, settings.GitHubLabels, cancellation);
+                        imported = new ImportedIssue(created, []);
+                        state.Issues.Add(id, imported);
+                    });
+                    Console.WriteLine(imported is null
+                        ? $"Would create issue for Redmine #{id}"
+                        : $"Did create issue for Redmine #{id} as GitHub issue #{imported.Number}");
+                    issues++;
+                }
+                // An update can be retried by comparing the saved Issue's content again.
+                else if (await github.SyncIssueContentAsync(imported.Number, title, body, options.DryRun, cancellation))
+                {
+                    Console.WriteLine($"{Verb} update issue for Redmine #{id}");
+                    updates++;
+                }
+
+                if (settings.GitHubPriority is { } priority &&
+                    issue.TryGetProperty("priority", out var sourcePriority) && sourcePriority.ValueKind == JsonValueKind.Object &&
+                    sourcePriority.TryGetProperty("id", out var sourcePriorityId) &&
+                    priority.Mapping.TryGetValue(sourcePriorityId.GetInt32(), out var option))
+                {
+                    // The issue is recorded before updating its priority. Retries compare the remote value.
+                    try
+                    {
+                        if (imported is null || await github.SyncPriorityAsync(
+                            imported.Number, priority.FieldId, option, options.DryRun, cancellation))
+                            Console.WriteLine($"{Verb} set priority for Redmine #{id}");
+                    }
+                    catch (Exception e) when (e is ApiException or SyncException)
+                    {
+                        throw new SyncException($"Priority sync failed for Redmine #{id} and GitHub issue #{imported!.Number} " +
+                            $"(Redmine priority ID {sourcePriorityId.GetInt32()}, GitHub field ID {priority.FieldId}). {e.Message}");
+                    }
+                }
+
+                foreach (var journal in history)
+                {
+                    failingJournal = journal.TryGetProperty("id", out var journalIdValue) && journalIdValue.TryGetInt32(out var parsed)
+                        ? parsed : null;
+                    var journalId = journal.GetProperty("id").GetInt32();
+                    if (journalId <= 0)
+                        throw new SyncException("Redmine returned an invalid journal ID.");
+                    if (imported?.Journals.Contains(journalId) == true)
+                        continue;
+
+                    var journalValues = JournalValues(journal, id, url);
+                    if (journalValues["notes"].Length == 0 && journalValues["changes"].Length == 0)
+                        continue;
+                    var commentBody = WithMarker(Marker(id, journalId), Templates.Render(settings.Templates.JournalBody, journalValues));
+                    await WriteAsync(state, new(id, journalId), async () =>
+                    {
+                        await github.AddCommentAsync(imported!.Number, commentBody, cancellation);
+                        imported.Journals.Add(journalId);
+                    });
+                    imported?.Journals.Add(journalId);
+                    Console.WriteLine($"{Verb} append Redmine #{id} journal #{journalId}");
+                    journals++;
                 }
             }
-
-            foreach (var journal in history)
+            catch (Exception e) when (SyncFailure.ShouldWrap(e, cancellation.IsCancellationRequested))
             {
-                var journalId = journal.GetProperty("id").GetInt32();
-                if (journalId <= 0)
-                    throw new SyncException("Redmine returned an invalid journal ID.");
-                if (imported?.Journals.Contains(journalId) == true)
-                    continue;
-
-                var journalValues = JournalValues(journal, id, url);
-                if (journalValues["notes"].Length == 0 && journalValues["changes"].Length == 0)
-                    continue;
-                var commentBody = WithMarker(Marker(id, journalId), Templates.Render(settings.Templates.JournalBody, journalValues));
-                await WriteAsync(state, new(id, journalId), async () =>
-                {
-                    await github.AddCommentAsync(imported!.Number, commentBody, cancellation);
-                    imported.Journals.Add(journalId);
-                });
-                imported?.Journals.Add(journalId);
-                Console.WriteLine($"{Verb} append Redmine #{id} journal #{journalId}");
-                journals++;
+                throw SyncFailure.Stop(e, redmineId, failingJournal);
             }
         }
 
@@ -239,9 +250,15 @@ internal sealed class Synchronizer(Settings settings, SyncOptions options, Redmi
 
     private static readonly Dictionary<string, string> DefaultFields = new()
     {
-        ["project"] = "Project", ["tracker"] = "Tracker", ["status"] = "Status", ["priority"] = "Priority",
-        ["assigned_to"] = "Assignee", ["fixed_version"] = "Target version", ["author"] = "Author",
-        ["created_on"] = "Created", ["updated_on"] = "Updated"
+        ["project"] = "Project",
+        ["tracker"] = "Tracker",
+        ["status"] = "Status",
+        ["priority"] = "Priority",
+        ["assigned_to"] = "Assignee",
+        ["fixed_version"] = "Target version",
+        ["author"] = "Author",
+        ["created_on"] = "Created",
+        ["updated_on"] = "Updated"
     };
 
     private Dictionary<string, string> IssueValues(JsonElement issue, string url) => new()

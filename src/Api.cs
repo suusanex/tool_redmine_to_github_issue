@@ -127,6 +127,39 @@ internal sealed class RedmineApi(Api api, Filters filters, TextWriter? diagnosti
         var listMatches = 0;
         var detailMatches = 0;
         long nextId = 1;
+
+        async Task<JsonElement?> NextIssueAsync(JsonElement issue)
+        {
+            int? id = null;
+            try
+            {
+                var issueId = issue.GetProperty("id").GetInt32();
+                id = issueId;
+                if (issueId < nextId)
+                    throw new SyncException("Redmine did not honor ascending issue ID pagination.");
+                nextId = issueId + 1L;
+                if (filters.FirstMismatch(issue, lowerBound, openStatusIds) is { } listMismatch)
+                {
+                    diagnostics?.WriteLine($"Redmine #{id} excluded at list: {listMismatch}");
+                    return null;
+                }
+                listMatches++;
+
+                var details = await DetailsAsync(id.Value, cancellation);
+                if (filters.FirstMismatch(details, lowerBound, openStatusIds) is { } detailMismatch)
+                {
+                    diagnostics?.WriteLine($"Redmine #{id} excluded at detail: {detailMismatch}");
+                    return null;
+                }
+                detailMatches++;
+                return details;
+            }
+            catch (Exception e) when (SyncFailure.ShouldWrap(e, cancellation.IsCancellationRequested))
+            {
+                throw SyncFailure.Stop(e, id);
+            }
+        }
+
         while (true)
         {
             var path = $"issues.json?{filters.Query(nextId, lowerBound)}";
@@ -150,25 +183,8 @@ internal sealed class RedmineApi(Api api, Filters filters, TextWriter? diagnosti
 
             foreach (var issue in page.EnumerateArray())
             {
-                var id = issue.GetProperty("id").GetInt32();
-                if (id < nextId)
-                    throw new SyncException("Redmine did not honor ascending issue ID pagination.");
-                nextId = (long)id + 1;
-                if (filters.FirstMismatch(issue, lowerBound, openStatusIds) is { } listMismatch)
-                {
-                    diagnostics?.WriteLine($"Redmine #{id} excluded at list: {listMismatch}");
-                    continue;
-                }
-                listMatches++;
-
-                var details = await DetailsAsync(id, cancellation);
-                if (filters.FirstMismatch(details, lowerBound, openStatusIds) is { } detailMismatch)
-                {
-                    diagnostics?.WriteLine($"Redmine #{id} excluded at detail: {detailMismatch}");
-                    continue;
-                }
-                detailMatches++;
-                yield return details;
+                if (await NextIssueAsync(issue) is { } details)
+                    yield return details;
             }
         }
     }
@@ -187,8 +203,9 @@ internal sealed class RedmineApi(Api api, Filters filters, TextWriter? diagnosti
     {
         var response = await api.SendAsync(HttpMethod.Get, $"issues/{id}.json?include=journals", cancellation);
         var issue = response.GetProperty("issue");
-        if (issue.GetProperty("id").GetInt32() != id)
-            throw new SyncException("Redmine returned a different issue than requested.");
+        var returned = issue.GetProperty("id").GetInt32();
+        if (returned != id)
+            throw new SyncException($"Redmine returned issue #{returned} instead of #{id}.");
         return issue;
     }
 }

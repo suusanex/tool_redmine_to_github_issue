@@ -220,8 +220,10 @@ try
     detailReads.Clear();
 
     issueFailure = "reject";
-    await RunAsync(1);
-    Check(remote.Count == 0, "definite rejection did not create an issue");
+    var rejectedCreate = await RunAsync(1);
+    Check(remote.Count == 0 && rejectedCreate.Contains("Sync stopped while processing Redmine #1") &&
+        rejectedCreate.Contains("HTTP 422") && !rejectedCreate.Contains("Added:"),
+        "create rejection names the Redmine ticket on stdout and does not look successful");
     issueFailure = "disconnect";
     await RunAsync(1);
     Check(remote.Count == 1 && remote[0].Comments.Count == 0, "create accepted despite disconnected response");
@@ -471,6 +473,32 @@ try
     Check(fullTitle.Length == 256 && remote[0].Title == fullTitle && !remote[0].Body.Contains("- Title:"),
         "a 256-character title is stored as the GitHub title without a body copy");
 
+    var savedSubject = source[0].Subject;
+    var savedTitle = configWithoutLabels["templates"]!["issue_title"]!.GetValue<string>();
+    source[0].Subject = "";
+    source[0].Updated = DateTimeOffset.UtcNow;
+    configWithoutLabels["templates"]!["issue_title"] = "{subject}";
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+    var dryStop = await RunAsync(1, "--dry-run");
+    Check(dryStop.Contains("Sync stopped while processing Redmine #1") && !dryStop.Contains("Planned:"),
+        "dry-run writes the failing ticket and the stop to stdout");
+    var liveStop = await RunAsync(1);
+    Check(liveStop.Contains("Sync stopped while processing Redmine #1") && !liveStop.Contains("Added:"),
+        "a normal run writes the failing ticket and the stop to stdout");
+    source[0].Subject = savedSubject;
+    source[0].Updated = DateTimeOffset.UtcNow;
+    configWithoutLabels["templates"]!["issue_title"] = savedTitle;
+    await File.WriteAllTextAsync(config, configWithoutLabels.ToJsonString());
+
+    source[0].History.Add(new(0, "invalid journal"));
+    var journalDry = await RunAsync(1, "--dry-run");
+    Check(journalDry.Contains("Sync stopped while processing Redmine #1 journal #0") && !journalDry.Contains("Planned:"),
+        "dry-run names the journal that stopped the sync");
+    var journalLive = await RunAsync(1);
+    Check(journalLive.Contains("Sync stopped while processing Redmine #1 journal #0") && !journalLive.Contains("Added:"),
+        "a normal run names the journal that stopped the sync");
+    source[0].History.RemoveAt(source[0].History.Count - 1);
+
     invalidRedmineResponse = true;
     var invalidResponse = await RunAsync(1, "--dry-run");
     Check(invalidResponse.Contains("Redmine GET issues.json returned invalid JSON") &&
@@ -501,7 +529,14 @@ try
         var stderr = await error;
         Check(process.ExitCode == expectedExit,
             $"expected exit {expectedExit}, got {process.ExitCode}: {stdout}{stderr}");
-        return expectedExit == 0 ? stdout : stderr;
+        if (expectedExit != 0)
+        {
+            Check(stdout.Contains("Sync stopped"),
+                $"failure must be reported on stdout: stdout={stdout} stderr={stderr}");
+            Check(!stdout.Contains("Planned:") && !stdout.Contains("Added:"),
+                $"aborted sync must not print the success summary: {stdout}");
+        }
+        return stdout;
     }
 }
 finally

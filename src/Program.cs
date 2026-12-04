@@ -42,27 +42,35 @@ internal static class Program
         }
         catch (Exception e) when (e is SyncException or ApiException)
         {
-            Console.Error.WriteLine(e.Message);
+            WriteFailure(e.Message);
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
         {
-            Console.Error.WriteLine("Sync cancelled.");
+            WriteFailure("Sync cancelled.");
             return 130;
         }
         catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
         {
-            Console.Error.WriteLine("API request failed or timed out. Run sync again to reconcile any pending write.");
+            WriteFailure(SyncFailure.SafeReason(e));
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException)
         {
-            Console.Error.WriteLine("Could not read configuration or access sync state.");
+            WriteFailure(SyncFailure.SafeReason(e));
         }
         catch (Exception e) when (e is ArgumentException or FormatException or JsonException
             or InvalidOperationException or KeyNotFoundException or OverflowException)
         {
-            Console.Error.WriteLine("Invalid configuration, sync state or API response.");
+            WriteFailure(SyncFailure.SafeReason(e));
         }
         return 1;
+    }
+
+    private static void WriteFailure(string message)
+    {
+        if (!message.StartsWith("Sync stopped", StringComparison.Ordinal))
+            message = $"Sync stopped. {message}";
+        Console.WriteLine(message);
+        Console.Out.Flush();
     }
 
     private static HttpClient Client() =>
@@ -97,3 +105,32 @@ internal static class Program
 }
 
 internal sealed record SyncOptions(string Config, bool DryRun, bool Rescan, bool RetryUnconfirmed, bool Diagnostics);
+
+internal static class SyncFailure
+{
+    public static bool ShouldWrap(Exception exception, bool cancellationRequested) =>
+        exception is not OperationCanceledException || !cancellationRequested;
+
+    public static SyncException Stop(Exception exception, int? redmineId, int? journalId = null)
+    {
+        var reason = exception is SyncException or ApiException ? exception.Message : SafeReason(exception);
+        if (reason.StartsWith("Sync stopped", StringComparison.Ordinal))
+            return new SyncException(reason);
+
+        var where = redmineId is int id
+            ? journalId is int journal
+                ? $" while processing Redmine #{id} journal #{journal}"
+                : $" while processing Redmine #{id}"
+            : "";
+        return new SyncException($"Sync stopped{where}. {reason}");
+    }
+
+    public static string SafeReason(Exception exception) => exception switch
+    {
+        HttpRequestException or OperationCanceledException =>
+            "API request failed or timed out. Run sync again to reconcile any pending write.",
+        IOException or UnauthorizedAccessException =>
+            "Could not read configuration or access sync state.",
+        _ => $"Invalid configuration, sync state or API response ({exception.GetType().Name})."
+    };
+}
